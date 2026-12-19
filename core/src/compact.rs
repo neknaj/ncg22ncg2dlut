@@ -12,6 +12,8 @@ pub struct Tile {
     pub n: u8,
     pub logic: u64,
     pub ripple: bool,
+    /// Original output zero is Cout; sum bits follow in ascending order.
+    pub carry_first: bool,
 }
 pub fn pack(f: impl Fn(u8) -> u8) -> u64 {
     (0..16).fold(0, |lut, i| lut | (u64::from(f(i) & 15) << (4 * i)))
@@ -46,14 +48,78 @@ fn output(net: &Netlist, input: u8, state: &[bool]) -> u8 {
         .fold(0, |v, (i, &w)| v | (u8::from(read(w, input, state)) << i))
 }
 
-// Check all inputs in groups of 64. Only accept the exact flattened order
-// A[0..k], B[0..k], optional Cin -> Sum[0..k], optional Cout.
+// Cut at each verified carry gate. Unknown inputs stay unknown; every
+// accepted sum and carry is exact for all local assignments.
+fn stages(net: &Netlist, k: usize, first: bool) -> bool {
+    let mut carries = vec![false; net.gates.len()];
+    let mut values = vec![None; net.gates.len()];
+    for bit in 0..k {
+        let read = |w: Wire, values: &[Option<u8>]| {
+            if (bit == 0 && w == Wire::Input(2 * k)) || matches!(w,Wire::Gate(j) if carries[j]) {
+                return Some(0xf0);
+            }
+            match w {
+                Wire::Input(j) if j == bit => Some(0xaa),
+                Wire::Input(j) if j == k + bit => Some(0xcc),
+                Wire::Constant(v) => Some(if v { 255 } else { 0 }),
+                Wire::Gate(j) => values[j],
+                _ => None,
+            }
+        };
+        for (j, g) in net.gates.iter().enumerate() {
+            values[j] = read(g.left, &values)
+                .zip(read(g.right, &values))
+                .map(|(a, b)| !(a | b));
+        }
+        let c = if bit > 0 || net.inputs > 2 * k {
+            0xf0
+        } else {
+            0
+        };
+        let sum = 0x66 ^ c;
+        let next = 0x88 | (0x66 & c);
+        if read(net.outputs[bit + usize::from(first)], &values) != Some(sum) {
+            return false;
+        }
+        if bit + 1 == k {
+            return net.outputs.len() == k
+                || read(net.outputs[if first { 0 } else { k }], &values) == Some(next);
+        }
+        for (flag, value) in carries.iter_mut().zip(&values) {
+            *flag = *value == Some(next);
+        }
+    }
+    false
+}
 fn ripple(net: &Netlist) -> Option<Tile> {
     let k = net.inputs / 2;
-    if !(2..=8).contains(&k) || !(k..=k + 1).contains(&net.outputs.len()) || net.gates.len() > 4096
+    if !(2..=64).contains(&k) || !(k..=k + 1).contains(&net.outputs.len()) || net.gates.len() > 4096
     {
         return None;
     }
+    let carry_first = if stages(net, k, false) {
+        false
+    } else if net.outputs.len() > k && stages(net, k, true) {
+        true
+    } else if k <= 8 && exhaustive(net, k, false).is_some() {
+        false
+    } else if k <= 8 && net.outputs.len() > k && exhaustive(net, k, true).is_some() {
+        true
+    } else {
+        return None;
+    };
+    Some(Tile {
+        width: 1,
+        height: (2 * k) as u32,
+        m: 1,
+        n: (2 * k + 1) as u8,
+        logic: adder_slice()[0],
+        ripple: true,
+        carry_first,
+    })
+}
+
+fn exhaustive(net: &Netlist, k: usize, first: bool) -> Option<()> {
     let mut gates = vec![0u64; net.gates.len()];
     for block in 0..(1usize << net.inputs).div_ceil(64) {
         let inputs: [u64; 17] = core::array::from_fn(|j| match j {
@@ -92,29 +158,22 @@ fn ripple(net: &Netlist) -> Option<Tile> {
         };
         for i in 0..k {
             let (a, b) = (inputs[i], inputs[k + i]);
-            if get(net.outputs[i], &gates) != a ^ b ^ carry {
+            if get(net.outputs[i + usize::from(first)], &gates) != a ^ b ^ carry {
                 return None;
             }
             carry = (a & b) | ((a ^ b) & carry);
         }
-        if net.outputs.len() > k && get(net.outputs[k], &gates) != carry {
+        if net.outputs.len() > k && get(net.outputs[if first { 0 } else { k }], &gates) != carry {
             return None;
         }
     }
-    Some(Tile {
-        width: 1,
-        height: (2 * k) as u32,
-        m: 1,
-        n: (2 * k + 1) as u8,
-        logic: adder_slice()[0],
-        ripple: true,
-    })
+    Some(())
 }
 
 /// Compile an acyclic, topologically ordered function in one LUT tick.
 pub fn function(net: &Netlist) -> Option<Tile> {
     net.layout().ok()?;
-    if net.inputs > 17 || net.outputs.len() > 9 {
+    if net.inputs > 129 || net.outputs.len() > 65 {
         return None;
     }
     for (j, g) in net.gates.iter().enumerate() {
@@ -142,6 +201,7 @@ pub fn function(net: &Netlist) -> Option<Tile> {
         n: 1,
         logic,
         ripple: false,
+        carry_first: false,
     })
 }
 
@@ -234,6 +294,7 @@ pub fn clocked(net: &Netlist, m: u8) -> Option<Tile> {
         n: if memory == 0 { 1 } else { 2 },
         logic,
         ripple: false,
+        carry_first: false,
     })
 }
 

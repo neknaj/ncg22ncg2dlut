@@ -10,7 +10,7 @@ pub mod reduce;
 pub mod slices;
 mod tracks;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Wire {
     Input(usize),
     Gate(usize),

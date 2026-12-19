@@ -155,6 +155,132 @@ pub fn reduce(net: &Netlist) -> Result<Netlist, Error> {
     })
 }
 
+/// Share identical NORs and prune unreachable gates in topological functions.
+/// Returns the number of synchronous evaluations until all outputs settle.
+pub fn function(net: &Netlist) -> Option<(Netlist, usize)> {
+    net.layout().ok()?;
+    let mut ids = BTreeMap::new();
+    let mut map = Vec::new();
+    let mut gates = Vec::new();
+    let lookup = |w, table: &[Wire]| match w {
+        Wire::Gate(i) => table.get(i).copied(),
+        _ => Some(w),
+    };
+    for g in &net.gates {
+        let mut a = lookup(g.left, &map)?;
+        let mut b = lookup(g.right, &map)?;
+        if b < a {
+            core::mem::swap(&mut a, &mut b);
+        }
+        if b == Wire::Constant(false) {
+            b = a;
+        }
+        let j = *ids.entry((a, b)).or_insert_with(|| {
+            gates.push(NorGate { left: a, right: b });
+            gates.len() - 1
+        });
+        map.push(Wire::Gate(j));
+    }
+    let mut outputs: Vec<_> = net
+        .outputs
+        .iter()
+        .map(|&w| lookup(w, &map))
+        .collect::<Option<_>>()?;
+    let mut live = vec![false; gates.len()];
+    let mark = |w, live: &mut [bool]| {
+        if let Wire::Gate(i) = w {
+            live[i] = true
+        }
+    };
+    for &w in &outputs {
+        mark(w, &mut live);
+    }
+    for (j, g) in gates.iter().enumerate().rev() {
+        if live[j] {
+            mark(g.left, &mut live);
+            mark(g.right, &mut live);
+        }
+    }
+    map.clear();
+    let mut kept = Vec::new();
+    let mut depths = Vec::new();
+    for (g, used) in gates.into_iter().zip(live) {
+        if used {
+            let left = lookup(g.left, &map)?;
+            let right = lookup(g.right, &map)?;
+            let depth = |w| match w {
+                Wire::Gate(j) => depths[j],
+                _ => 0usize,
+            };
+            depths.push(1 + depth(left).max(depth(right)));
+            map.push(Wire::Gate(kept.len()));
+            kept.push(NorGate { left, right });
+        } else {
+            map.push(Wire::Constant(false));
+        }
+    }
+    for w in &mut outputs {
+        *w = lookup(*w, &map)?;
+    }
+    let base = Netlist {
+        inputs: net.inputs,
+        gates: kept,
+        outputs,
+    };
+    let mut width = base.layout().ok()?.width();
+    let mut best = None;
+    for mode in 0..4 {
+        let alt = cluster(&base, mode & 1 != 0, mode & 2 != 0);
+        let w = alt.layout().ok()?.width();
+        if w < width {
+            width = w;
+            best = Some(alt);
+        }
+    }
+    Some((best.unwrap_or(base), depths.into_iter().max().unwrap_or(1)))
+}
+
+/// Place producers close to their consumers by walking the output cones.
+/// The source is a validated acyclic function from function().
+fn cluster(net: &Netlist, reverse: bool, swap: bool) -> Netlist {
+    let mut stack = net.outputs.clone();
+    if !reverse {
+        stack.reverse();
+    }
+    let mut gates = Vec::new();
+    let mut map = vec![None; net.gates.len()];
+    let remap = |w, map: &[Option<Wire>]| match w {
+        Wire::Gate(j) => map[j],
+        _ => Some(w),
+    };
+    while let Some(w) = stack.pop() {
+        let Wire::Gate(j) = w else { continue };
+        if map[j].is_some() {
+            continue;
+        }
+        let g = net.gates[j];
+        if let (Some(left), Some(right)) = (remap(g.left, &map), remap(g.right, &map)) {
+            map[j] = Some(Wire::Gate(gates.len()));
+            gates.push(NorGate { left, right });
+        } else {
+            stack.push(w);
+            stack.extend(if swap {
+                [g.left, g.right]
+            } else {
+                [g.right, g.left]
+            });
+        }
+    }
+    Netlist {
+        inputs: net.inputs,
+        gates,
+        outputs: net
+            .outputs
+            .iter()
+            .map(|&w| remap(w, &map).unwrap())
+            .collect(),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +341,37 @@ mod tests {
             .map(|g| !(read(g.left) || read(g.right)))
             .collect();
         outputs
+    }
+
+    #[test]
+    fn shared_function_preserves_order_and_settles_at_depth() {
+        let gate = |left, right| NorGate { left, right };
+        let net = Netlist {
+            inputs: 3,
+            gates: vec![
+                gate(Input(0), Input(1)),
+                gate(Input(1), Input(0)),
+                gate(Gate(0), Input(2)),
+                gate(Input(2), Gate(1)),
+                gate(Gate(3), Gate(2)),
+                gate(Gate(4), Gate(1)),
+            ],
+            outputs: vec![Gate(4), Gate(3), Gate(0), Input(2)],
+        };
+        let (alt, depth) = function(&net).unwrap();
+        assert_eq!((alt.gates.len(), depth), (3, 3));
+        let mut old = vec![false; 6];
+        let mut new = vec![false; 3];
+        for input in 0..8 {
+            for _ in 0..depth {
+                observe(&net, &mut old, input);
+                observe(&alt, &mut new, input);
+            }
+            assert_eq!(
+                observe(&net, &mut old, input),
+                observe(&alt, &mut new, input)
+            );
+        }
     }
 
     #[test]

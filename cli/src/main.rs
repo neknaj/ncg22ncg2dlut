@@ -98,6 +98,29 @@ fn run() -> Result<(), String> {
     } else {
         None
     };
+    let candidate = if machine.combinational && tile.is_none() && slices.is_none() {
+        ncg22ncg2dlut_core::reduce::function(net)
+    } else {
+        None
+    };
+    let (net, layout, periods) = if let Some((smaller, depth)) = &candidate {
+        let alt = smaller.layout().map_err(|e| format!("{e:?}"))?;
+        if u64::from(alt.width()) * u64::from(alt.height())
+            <= u64::from(layout.width()) * u64::from(layout.height())
+        {
+            println!(
+                "original_gates={} reduced_gates={} depth={}",
+                net.gates.len(),
+                smaller.gates.len(),
+                depth
+            );
+            (smaller, alt, *depth)
+        } else {
+            (net, layout, *depth)
+        }
+    } else {
+        (net, layout, net.gates.len().max(1))
+    };
     let (w, h) = if let Some(s) = &slices {
         (1, s.rows.len() as u32)
     } else {
@@ -112,8 +135,15 @@ fn run() -> Result<(), String> {
         net.outputs.len(),
         match &tile {
             Some(t) if t.ripple => format!(
-                "m=1 n={} ripple A=west-odd B=west-even Cin=north Sum=west-odd Cout=south",
-                t.n
+                "m=1 n={} ripple A=west-odd B=west-even Cin=north Sum=west-odd Cout=south output_order={}",
+                t.n,
+                if t.carry_first {
+                    "Cout,Sum"
+                } else if net.outputs.len() == net.inputs / 2 {
+                    "Sum"
+                } else {
+                    "Sum,Cout"
+                }
             ),
             Some(t) => format!("m={} n={} logic=({},1) ports=N,E,S,W", t.m, t.n, t.width),
             None if slices.is_some() => {
@@ -125,7 +155,7 @@ fn run() -> Result<(), String> {
             }
             None if machine.combinational => format!(
                 "hold input across {} clock periods of {:?}",
-                net.gates.len().max(1),
+                periods,
                 layout.timing()
             ),
             None => format!("{:?}", layout.timing()),
