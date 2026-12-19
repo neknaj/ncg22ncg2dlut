@@ -72,3 +72,12 @@ impl Memory {
         })
     }
 }
+mod aligned;
+pub use aligned::AlignedMemory;
+mod serial;
+pub use serial::SerialMemory;
+mod dense;
+pub use dense::DenseMemory;
+mod ring;
+pub use ring::{BankedMemory, RingMemory};
+pub use ring::{FixedArray, PairedMemory};
