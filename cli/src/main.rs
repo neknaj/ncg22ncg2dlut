@@ -121,7 +121,14 @@ fn run() -> Result<(), String> {
     } else {
         (net, layout, net.gates.len().max(1))
     };
-    let (w, h) = if let Some(s) = &slices {
+    let feed = if candidate.is_some() {
+        ncg22ncg2dlut_core::feed::Feed::new(net)
+    } else {
+        None
+    };
+    let (w, h) = if let Some(f) = &feed {
+        (f.width(), f.height())
+    } else if let Some(s) = &slices {
         (1, s.rows.len() as u32)
     } else {
         tile.as_ref()
@@ -153,6 +160,14 @@ fn run() -> Result<(), String> {
                     s.ticks, s.inputs, s.outputs
                 )
             }
+            None if feed.is_some() => {
+                let f = feed.as_ref().unwrap();
+                format!(
+                    "m=1 n={} feed inputs=west:1 outputs=west:{}",
+                    f.ticks,
+                    f.output_start + 1
+                )
+            }
             None if machine.combinational => format!(
                 "hold input across {} clock periods of {:?}",
                 periods,
@@ -174,6 +189,9 @@ fn run() -> Result<(), String> {
             w,
             h,
             |x, y| {
+                if let Some(f) = &feed {
+                    return f.lut(x, y);
+                }
                 if let Some(s) = &slices {
                     return s.rows[y as usize];
                 }
