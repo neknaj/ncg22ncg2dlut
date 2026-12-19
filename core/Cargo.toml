@@ -1,0 +1,5 @@
+[package]
+name = "ncg22ncg2dlut-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"

@@ -1,0 +1,17 @@
+name: check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add thumbv6m-none-eabi wasm32-wasip2
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked -p ncg22ncg2dlut-core --target thumbv6m-none-eabi
+      - run: cargo build --locked --target wasm32-wasip2
+      - run: cargo run --locked -- examples/feedback.toml feedback.ncg2dlut

@@ -1,0 +1,15 @@
+[package]
+name = "ncg22ncg2dlut-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "ncg22ncg2dlut"
+path = "src/main.rs"
+
+[dependencies]
+ncg22ncg2dlut-core = { path = "../core" }
+circuitgame2-core = { git = "https://github.com/neknaj/circuitgame2-core", rev = "1a5a93164f37e328b6e3cdc4358906ef05b96d79" }
+
+toml = '0.8.23'

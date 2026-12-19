@@ -1,0 +1,168 @@
+#![forbid(unsafe_code)]
+mod source;
+use ncg22ncg2dlut_core::{binary, compact};
+use std::{
+    env, fs,
+    io::{BufWriter, Write},
+    path::Path,
+    process::ExitCode,
+};
+
+fn run() -> Result<(), String> {
+    let mut args: Vec<_> = env::args_os().skip(1).collect();
+    let m = if args.first().is_some_and(|a| a == "--block") && args.len() >= 3 {
+        args.remove(0);
+        args.remove(0)
+            .to_str()
+            .and_then(|v| v.parse::<u8>().ok())
+            .filter(|&v| v > 0)
+            .ok_or("invalid --block")?
+    } else {
+        1
+    };
+    if !(1..=2).contains(&args.len()) {
+        return Err("usage: ncg22ncg2dlut [--block M] PROJECT.toml [OUTPUT.ncg2dlut]".into());
+    }
+    let path = Path::new(&args[0]);
+    let root = path.parent().ok_or("invalid project path")?;
+    let read = |p: &Path| fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+    let project = read(path)?
+        .parse::<toml::Table>()
+        .map_err(|e| e.to_string())?;
+    let entry = project
+        .get("entry")
+        .and_then(toml::Value::as_str)
+        .ok_or("missing entry")?;
+    let files = project
+        .get("sources")
+        .and_then(toml::Value::as_array)
+        .ok_or("missing sources")?;
+    let sources = files
+        .iter()
+        .map(|p| read(&root.join(p.as_str().ok_or("invalid source path")?)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let machine = source::lower_vm(
+        &sources.iter().map(String::as_str).collect::<Vec<_>>(),
+        entry,
+    )?;
+    let h = &machine.hierarchy;
+    println!(
+        "reachable modules={} functions={} calls={} direct_nors={} depth={}",
+        h.modules, h.functions, h.calls, h.direct_nors, h.max_depth
+    );
+    let reduced;
+    let net = if machine.combinational {
+        &machine.net
+    } else {
+        reduced = ncg22ncg2dlut_core::reduce::reduce(&machine.net).map_err(|e| format!("{e:?}"))?;
+        println!(
+            "original_gates={} reduced_gates={}",
+            machine.net.gates.len(),
+            reduced.gates.len()
+        );
+        &reduced
+    };
+    let mut latch_bits = 0;
+    let mut ram_bits = 0u64;
+    for storage in &machine.storage {
+        match storage.kind {
+            source::Kind::Latch => latch_bits += storage.read.len(),
+            source::Kind::Ram { address_bits } => {
+                ram_bits += (storage.read.len() as u64) << address_bits
+            }
+        }
+    }
+    println!(
+        "external_inputs={} external_outputs={} storage={} latch_bits={latch_bits} ram_bits={ram_bits} storage_drive_bits={}",
+        machine.external_inputs,
+        machine.external_outputs,
+        machine.storage.len(),
+        machine.storage.iter().map(|s| s.drive.len()).sum::<usize>()
+    );
+    let layout = net.layout().map_err(|e| format!("{e:?}"))?;
+    let tile = if !machine.storage.is_empty() {
+        None
+    } else if machine.combinational {
+        if m != 1 {
+            return Err("--block applies only to modules".into());
+        }
+        compact::function(net)
+    } else {
+        compact::clocked(net, m)
+    };
+    if m != 1 && tile.is_none() {
+        return Err("block does not fit a compact tile".into());
+    }
+    let slices = if machine.combinational && tile.is_none() {
+        ncg22ncg2dlut_core::slices::function(net)
+    } else {
+        None
+    };
+    let (w, h) = if let Some(s) = &slices {
+        (1, s.rows.len() as u32)
+    } else {
+        tile.as_ref()
+            .map_or((layout.width(), layout.height()), |t| (t.width, t.height))
+    };
+    let bytes = 64 + 8 * u64::from(w) * u64::from(h);
+    println!(
+        "{entry}: inputs={} gates={} outputs={} grid={w}x{h} bytes={bytes} {}",
+        net.inputs,
+        net.gates.len(),
+        net.outputs.len(),
+        match &tile {
+            Some(t) if t.ripple => format!(
+                "m=1 n={} ripple A=west-odd B=west-even Cin=north Sum=west-odd Cout=south",
+                t.n
+            ),
+            Some(t) => format!("m={} n={} logic=({},1) ports=N,E,S,W", t.m, t.n, t.width),
+            None if slices.is_some() => {
+                let s = slices.as_ref().unwrap();
+                format!(
+                    "m=1 n={} (row0,mask) inputs={:?} outputs={:?}",
+                    s.ticks, s.inputs, s.outputs
+                )
+            }
+            None if machine.combinational => format!(
+                "hold input across {} clock periods of {:?}",
+                net.gates.len().max(1),
+                layout.timing()
+            ),
+            None => format!("{:?}", layout.timing()),
+        }
+    );
+    if let Some(output) = args.get(1) {
+        if !machine.storage.is_empty() {
+            return Err("storage requires a host adapter; standalone output disabled".into());
+        }
+        if bytes > 1 << 30 {
+            return Err("output exceeds CLI limit of 1 GiB".into());
+        }
+        let file = fs::File::create_new(output).map_err(|e| e.to_string())?;
+        let mut writer = BufWriter::new(file);
+        binary::write_with(
+            w,
+            h,
+            |x, y| {
+                if let Some(s) = &slices {
+                    return s.rows[y as usize];
+                }
+                tile.as_ref()
+                    .map_or_else(|| layout.lut(x, y), |t| t.lut(x, y))
+            },
+            |chunk| writer.write_all(chunk),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}

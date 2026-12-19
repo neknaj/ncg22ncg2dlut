@@ -1,0 +1,3 @@
+(using nor)
+(module branch (in hold) (out q)
+  (def q (nor hold q)))
