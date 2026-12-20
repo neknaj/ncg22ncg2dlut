@@ -4,14 +4,16 @@
 //!     cargo run --release -p ncg2dlut-hand --example board_dump -- DIR
 //!     python3 scripts/board_view.py DIR target/bench/hand-board.html
 use ncg2dlut_hand::asm::uart_boot;
-use ncg2dlut_hand::micro::{assemble, microcode};
+use ncg2dlut_hand::micro::{Flow, assemble, microcode};
+use ncg2dlut_hand::pnr::End;
 use ncg2dlut_hand::word::encode;
 
 fn main() {
     let dir = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "target/bench/hand-board".into());
-    let img = encode(&assemble(&microcode()));
+    let prog = assemble(&microcode());
+    let img = encode(&prog);
     let cpu = ncg2dlut_hand::cpu::build(&img, &uart_boot());
     let g = &cpu.p.g;
     let (x0, y0, x1, y1) = cpu.p.area;
@@ -112,5 +114,309 @@ fn main() {
     }
     std::fs::write(format!("{dir}/board.entropy"), ent).unwrap();
     std::fs::write(format!("{dir}/board.io"), io).unwrap();
+    regions(&dir, &cpu, &prog, w, h);
     println!("wrote {dir}: board {w}x{h}");
+}
+
+/// Functional regions for hand/scripts/region_view.py: `regions.cells` gives
+/// one byte per cell (255 empty, 0 routing outside every block, else 1 + the
+/// index in `regions.json`), and `regions.json` names each region. ROM cells
+/// take the micro-routine whose word they hold.
+fn regions(
+    dir: &str,
+    cpu: &ncg2dlut_hand::cpu::Cpu,
+    prog: &ncg2dlut_hand::micro::Program,
+    w: usize,
+    h: usize,
+) {
+    use ncg2dlut_hand::ctl::{COLS, ROWS};
+    type R = (&'static str, &'static str, &'static str);
+    // ROM routine groups first, then the blocks.
+    let groups: [(R, &[&str]); 10] = [
+        (
+            (
+                "命令フェッチ",
+                "PC の命令語を ROM/RAM から取り込む",
+                "#4e79a7",
+            ),
+            &[
+                "fetch", "f_rom", "f_rom2", "f_ram", "f_ram3", "f_half", "f_hi", "f_lo", "f_ram2",
+                "f_wait",
+            ],
+        ),
+        (
+            (
+                "レジスタ読み出し",
+                "rs1/rs2 を RAM 上の x0–x31 から読む",
+                "#76b7b2",
+            ),
+            &["regs", "r1_got", "r2_got", "r1_wait", "r2_wait"],
+        ),
+        (
+            ("書き戻し・PC 更新", "rd への書き込みと PC+4", "#9c755f"),
+            &["wb", "wb2", "next4", "wbj", "wbj2", "mv_a", "link"],
+        ),
+        (
+            (
+                "整数演算",
+                "ADDI・ADD・SUB・論理・シフト・LUI・AUIPC",
+                "#edc948",
+            ),
+            &[
+                "opimm",
+                "addi",
+                "slli",
+                "slli2",
+                "sltiu",
+                "xori",
+                "ori",
+                "andi",
+                "srxi",
+                "srli",
+                "srli2",
+                "srai",
+                "srai2",
+                "op",
+                "op0",
+                "add",
+                "sltu",
+                "sltiu_set",
+                "xor",
+                "or",
+                "and",
+                "srl",
+                "op20",
+                "op20_f3",
+                "sub",
+                "op1",
+                "op1_f3",
+                "opimm32",
+                "opimm32_f3",
+                "addiw",
+                "lui",
+                "auipc",
+                "op_n0",
+                "op_n20",
+                "srxi2",
+            ],
+        ),
+        (
+            ("乗算", "MUL・MULHU のシフト加算ループ", "#499894"),
+            &[
+                "mul", "mloop", "madd", "mshift", "mdone", "mdone_f3", "mulhi",
+            ],
+        ),
+        (
+            ("分岐・ジャンプ", "Bxx・JAL・JALR", "#f28e2b"),
+            &[
+                "jump", "jal", "jalr", "jalr_f3", "jalr0", "branch", "taken", "beq", "blt", "bltu",
+            ],
+        ),
+        (
+            ("ロード", "LD・LW・LH・LB とアドレス検査", "#e15759"),
+            &[
+                "load", "lalign2", "lalign8", "lchk", "lchk2", "lread", "l_got", "ldw", "lb",
+                "lbu", "lh", "lhu", "l_wait",
+            ],
+        ),
+        (
+            ("ストア", "SD・SW・SH・SB と書き込み許可", "#ff9da7"),
+            &[
+                "store", "salign2", "salign4", "salign8", "schk", "schk2", "swrite", "sdw", "sb",
+                "sb_got", "sb_wait", "sh_got", "sh_wait", "sw", "sw_got", "sw_wait",
+            ],
+        ),
+        (
+            ("UART・MMIO", "状態・データ読み出しと受信応答", "#a0cbe8"),
+            &[
+                "lmmio", "lmmio_f3", "ldstat", "lddata", "smmio", "smmio_f3", "sack2", "lduart2",
+            ],
+        ),
+        (
+            (
+                "停止・未対応命令",
+                "表の空きエントリ（未対応の opcode/funct3）と停止",
+                "#79706e",
+            ),
+            &["halt"],
+        ),
+    ];
+    let blocks: [R; 12] = [
+        ("ROM の空きスロット", "使われていないマイクロ語", "#3a3f47"),
+        (
+            "ROM 出力選択",
+            "4 つの語から 1 つを選ぶ行（上: 次アドレス、下: 制御フィールド）",
+            "#8a8fa0",
+        ),
+        ("ROM 行選択", "左右の行デコーダ", "#b6bccb"),
+        ("シーケンサ", "次アドレス計算・条件分岐・遅延線", "#2f6fd6"),
+        (
+            "一時レジスタ 7 本",
+            "A・B・R・T・PC・I・D、各 64 ビットの循環ループ",
+            "#d37295",
+        ),
+        ("シフタ", "0–63 ビットの遅延シフト", "#b07aa1"),
+        (
+            "ALU・Y 入力",
+            "1 ビットずつの加算・論理、Y 側の OR",
+            "#ff4f6d",
+        ),
+        ("フラグ・シフト量", "Z・C・N と SH ラッチ", "#fabfd2"),
+        (
+            "命令捕獲・ディスパッチ",
+            "命令語の下位 15 ビットと opcode/funct3",
+            "#8cd17d",
+        ),
+        (
+            "定数・ブート ROM 表",
+            "16 個の定数と 16 語のブートプログラム",
+            "#bcbd22",
+        ),
+        (
+            "タイミング",
+            "1 周期を刻むトークンと 128 tick 窓の 2 本のループ",
+            "#59a14f",
+        ),
+        ("起動", "電源投入時に 1 回だけパルスを出す", "#ff6f59"),
+    ];
+    // Micro-routine of each slot: real labels, with the assembler's fresh
+    // fallthrough labels traced back to the routine they continue.
+    let src = microcode();
+    let mut owner: std::collections::HashMap<String, String> = Default::default();
+    let mut fresh = 0;
+    let mut cur = String::new();
+    let mut labels: Vec<Option<String>> = src.ops.iter().map(|o| o.0.clone()).collect();
+    for k in 0..src.ops.len() {
+        if let Some(l) = &labels[k] {
+            if !l.starts_with('.') {
+                cur = l.clone();
+            }
+        }
+        if matches!(src.ops[k].1.flow, Flow::Next)
+            && k + 1 < src.ops.len()
+            && labels[k + 1].is_none()
+        {
+            fresh += 1;
+            let l = format!(".{fresh}");
+            owner.insert(l.clone(), cur.clone());
+            labels[k + 1] = Some(l);
+        }
+    }
+    let group_of_slot = |p: usize| -> Option<usize> {
+        let placed = prog.rom.get(p)?.as_ref()?;
+        let l = placed.label.clone().unwrap_or_default();
+        // Trampolines are named "->target".
+        let l = l.strip_prefix("->").map(str::to_string).unwrap_or(l);
+        let r = owner.get(&l).cloned().unwrap_or(l);
+        Some(
+            groups
+                .iter()
+                .position(|(_, ns)| ns.contains(&r.as_str()))
+                .unwrap_or(9),
+        )
+    };
+    let ng = groups.len();
+    let id_block = |k: usize| (1 + ng + k) as u8;
+    let (x0, y0) = (cpu.p.area.0, cpu.p.area.1);
+    let mut reg = vec![255u8; w * h];
+    for (&(x, y), _) in &cpu.p.g.cells {
+        if x >= x0 && y >= y0 && ((x - x0) as usize) < w && ((y - y0) as usize) < h {
+            reg[(y - y0) as usize * w + (x - x0) as usize] = 0;
+        }
+    }
+    let mut paint = |x: i32, y: i32, id: u8| {
+        if x < x0 || y < y0 || (x - x0) as usize >= w || (y - y0) as usize >= h {
+            return;
+        }
+        let k = (y - y0) as usize * w + (x - x0) as usize;
+        if reg[k] == 0 {
+            reg[k] = id;
+        }
+    };
+    let rect = |paint: &mut dyn FnMut(i32, i32, u8), x: i32, y: i32, rw: i32, rh: i32, id: u8| {
+        for yy in y..y + rh {
+            for xx in x..x + rw {
+                paint(xx, yy, id);
+            }
+        }
+    };
+    let (xr, yr) = (cpu.ctl.xr, cpu.ctl.yr);
+    let (rows, cols) = (ROWS as i32, COLS as i32);
+    // ROM array: row r holds addresses a*8 .. a*8+7, a = ROWS-1-r; column
+    // 4b+v holds variant v (two sides).
+    for r in 0..rows {
+        let a = (rows - 1 - r) as usize;
+        for c in 0..cols {
+            let v = (c % 4) as usize;
+            let g = group_of_slot(a * 8 + 2 * v).or_else(|| group_of_slot(a * 8 + 2 * v + 1));
+            let id = g.map_or(id_block(0), |g| (1 + g) as u8);
+            paint(xr + c, yr + r, id);
+        }
+    }
+    rect(&mut paint, xr, yr - 5, cols, 5, id_block(1));
+    rect(&mut paint, xr, yr + rows, cols, 5, id_block(1));
+    rect(&mut paint, xr - 2, yr, 2, rows, id_block(2));
+    rect(&mut paint, xr + cols, yr, 2, rows, id_block(2));
+    rect(&mut paint, xr - 2, yr - 22, 60, 17, id_block(3));
+    let dp = &cpu.dp;
+    let (hx, dy) = (dp.hx, dp.y0);
+    let at = |n| cpu.p.end_pos(End::Node(n));
+    rect(&mut paint, hx - 3, dy, 69, 14, id_block(4));
+    let a = at(dp.a);
+    rect(&mut paint, a.0 - 8, a.1 - 3, 10, 6, id_block(6));
+    let z = at(dp.z1);
+    rect(&mut paint, a.0 - 9, a.1 + 3, 20, 6, id_block(7));
+    let _ = z;
+    for &n in &dp.sh {
+        let q = at(n);
+        rect(&mut paint, q.0 - 1, q.1 - 1, 3, 3, id_block(7));
+    }
+    let tg = at(dp.tok_gate);
+    rect(&mut paint, tg.0 - 1, tg.1 - 1, 3, 3, id_block(7));
+    let xg = at(dp.xg);
+    rect(
+        &mut paint,
+        xg.0 - 3,
+        xg.1 - 1,
+        7,
+        a.1 - xg.1 - 2,
+        id_block(5),
+    );
+    rect(&mut paint, 16, 105, 20, 8, id_block(8));
+    rect(&mut paint, 118, 116, 78, 19, id_block(9));
+    let bb = |path: &[((i32, i32), u8, u8)]| {
+        let xs = path.iter().map(|p| p.0.0);
+        let ys = path.iter().map(|p| p.0.1);
+        (
+            xs.clone().min().unwrap(),
+            ys.clone().min().unwrap(),
+            xs.max().unwrap(),
+            ys.max().unwrap(),
+        )
+    };
+    for ch in [&cpu.tchain, &cpu.wchain] {
+        let b = bb(&ch.path);
+        rect(
+            &mut paint,
+            b.0,
+            b.1,
+            b.2 - b.0 + 1,
+            b.3 - b.1 + 1,
+            id_block(10),
+        );
+    }
+    rect(&mut paint, 125, 83, 5, 3, id_block(11));
+    let mut json = String::from("[");
+    for (k, ((n, d, c), _)) in groups.iter().enumerate() {
+        json += &format!(
+            "{}[\"{n}\",\"{d}\",\"{c}\",\"rom\"]",
+            if k == 0 { "" } else { "," }
+        );
+    }
+    for (n, d, c) in blocks.iter() {
+        json += &format!(",[\"{n}\",\"{d}\",\"{c}\",\"block\"]");
+    }
+    json += "]";
+    std::fs::write(format!("{dir}/regions.json"), json).unwrap();
+    std::fs::write(format!("{dir}/regions.cells"), reg).unwrap();
 }
