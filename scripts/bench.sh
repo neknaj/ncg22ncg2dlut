@@ -10,7 +10,8 @@
 # included. Goal: 100,000. Results append to .bench/history.tsv.
 # Env: CPU_DIR (default ../run_baremetal_rust_ncg2_cpu), COLUMNS_JOIN (16),
 #      SPLIT (128), NCG_BOARD_GAP, NCG_PAIRED, NCG_BLOCK_CACHE
-#      (default target/block-cache; set empty to disable).
+#      (default target/block-cache; set empty to disable),
+#      CARGO_PROFILE (default fast-release; set release for full opt).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 note="" view=""
@@ -32,12 +33,13 @@ sed -e "s#\"\(\.\./\)*circuitgame2/run_baremetal_rust_ncg2_cpu/#\"$cpu/#" \
     -e "s#\"release.ncg2\"#\"$PWD/examples/uart/release.ncg2\"#" \
     examples/uart/profiles.toml > "$prof"
 
-cargo build --release --locked --quiet --bin ncg22ncg2dlut
+profile=${CARGO_PROFILE:-fast-release}
+cargo build --profile "$profile" --locked --quiet --bin ncg22ncg2dlut
 export NCG_BLOCK_CACHE=${NCG_BLOCK_CACHE-target/block-cache}
 out=target/bench/last.out err=target/bench/last.err
 if [[ -n $view ]]; then export NCG_BOARD_DUMP=target/bench/board; else unset NCG_BOARD_DUMP; fi
 start=$(date +%s.%N)
-if ! ./target/release/ncg22ncg2dlut --profile release --system \
+if ! "./target/$profile/ncg22ncg2dlut" --profile release --system \
     --join "${COLUMNS_JOIN:-16}" --split "${SPLIT:-128}" "$@" "$prof" >"$out" 2>"$err"; then
   echo "run failed; see $err" >&2; tail -5 "$err" >&2; exit 1
 fi
