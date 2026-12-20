@@ -456,10 +456,7 @@ pub fn microcode() -> Source {
     use Reg::*;
     let mut s = Source::default();
     // ---- fetch: PC < 0x80 is the boot ROM, otherwise the application RAM.
-    s.at(
-        "fetch",
-        u().x(Pc).k(0x80).sub().f().br(Cond::C, "f_ram", "f_rom"),
-    );
+    s.at("fetch", u().x(Pc).srl(7).f().br(Cond::Z, "f_rom", "f_ram"));
     s.at("f_rom", u().x(Pc).sll(62).f().br(Cond::Z, "f_rom2", "halt"));
     s.at("f_rom2", u().x(Pc).srl(3).to_sh());
     s.then(u().y(Y::Rom).to(D).go("f_half"));
@@ -611,13 +608,13 @@ pub fn microcode() -> Source {
     s.table("op1_f3", 8, &[(0, "mul"), (3, "mul")]);
     // MUL / MULHU: shift-add, high half in R, low half shifted into B.
     s.at("mul", u().to(R));
-    s.then(u().k(64).to(D));
+    s.then(u().k(1).sub().to(D)); // D = !0: 64 iterations of D <<= 1
     s.at("mloop", u().x(B).sll(63).f().br(Cond::Z, "mshift", "madd"));
     s.at("madd", u().x(R).yr(A).to(R).f().go("mshift"));
     s.at("mshift", u().x(R).sll(63).to(T));
     s.then(u().x(B).srl(1).yr(T).op(Op::Or).to(B));
     s.then(u().x(R).srl(1).y(Y::Carry63).op(Op::Or).to(R));
-    s.then(u().x(D).k(1).sub().to(D).f().br(Cond::Z, "mdone", "mloop"));
+    s.then(u().x(D).sll(1).to(D).f().br(Cond::Z, "mdone", "mloop"));
     s.at("mdone", u().disp_f3("mdone_f3"));
     s.table("mdone_f3", 8, &[(0, "wb"), (3, "mulhi")]);
     s.at("mulhi", u().x(R).to(B).go("wb"));
@@ -878,22 +875,6 @@ pub fn shift(x: u64, mode: Shift, d: u32) -> u64 {
     }
 }
 
-/// Frame-level model of the engine, one micro-operation per step.
-pub struct Engine<'p> {
-    pub prog: &'p Program,
-    pub upc: u16,
-    pub regs: [u64; 7],
-    pub sh: u32,
-    pub opcode: u32,
-    pub f3: u32,
-    pub z: bool,
-    pub c: bool,
-    pub n: bool,
-    pub rom: [u64; crate::iss::ROM_WORDS],
-    pub stopped: bool,
-    pub steps: u64,
-}
-
 /// External memory port as seen by the engine.
 pub trait Port {
     /// Issue a request; a read is answered in a later micro-operation.
@@ -905,116 +886,4 @@ pub trait Port {
 pub enum Event {
     Commit { pc: u64 },
     Halt,
-}
-
-impl<'p> Engine<'p> {
-    pub fn new(prog: &'p Program, rom: [u64; crate::iss::ROM_WORDS]) -> Self {
-        Self {
-            prog,
-            upc: prog.entry,
-            regs: [0; 7],
-            sh: 0,
-            opcode: 0,
-            f3: 0,
-            z: false,
-            c: false,
-            n: false,
-            rom,
-            stopped: false,
-            steps: 0,
-        }
-    }
-    pub fn reg(&self, r: Reg) -> u64 {
-        self.regs[r as usize]
-    }
-    pub fn step(
-        &mut self,
-        port: &mut impl Port,
-        uart: &mut impl crate::iss::Uart,
-    ) -> Option<Event> {
-        let placed = self.prog.rom[self.upc as usize]
-            .as_ref()
-            .unwrap_or_else(|| panic!("empty micro address {}", self.upc));
-        let op = &placed.op;
-        self.steps += 1;
-        let response = port.poll();
-        let d = match op.amt {
-            Amt::K(k) => u32::from(k),
-            Amt::Sh => self.sh,
-        };
-        let x = op.x.map_or(0, |r| self.reg(r));
-        let xs = shift(x, op.shift, d);
-        let y = match op.y {
-            Y::Zero => 0,
-            Y::Reg(r) => self.reg(r),
-            Y::Const(c) => c,
-            Y::Rom => self.rom[(self.sh & 15) as usize],
-            Y::UartStatus => uart.status(),
-            Y::UartData => uart.data(),
-            Y::NotCarry0 => u64::from(!self.c),
-            Y::Carry63 => u64::from(self.c) << 63,
-            Y::Rdata => response.unwrap_or(0),
-        };
-        let yv = if op.yinv { !y } else { y };
-        let (res, carry) = match op.op {
-            Op::Add => {
-                let (s1, c1) = xs.overflowing_add(yv);
-                let (s2, c2) = s1.overflowing_add(u64::from(op.cin));
-                (s2, c1 || c2)
-            }
-            Op::Xor => (xs ^ yv ^ if op.cin { !0 } else { 0 }, false),
-            Op::And => (xs & yv, false),
-            Op::Or => (xs | yv, true),
-        };
-        if op.flags {
-            self.z = res == 0;
-            self.c = carry;
-            self.n = ((xs ^ yv) >> 63) & 1 == 1;
-        }
-        let event = op.commit.then(|| Event::Commit {
-            pc: self.reg(Reg::Pc),
-        });
-        match op.dest {
-            Dest::None => {}
-            Dest::Reg(r) => {
-                self.regs[r as usize] = res;
-                if r == Reg::I {
-                    self.opcode = (res & 0x7f) as u32;
-                    self.f3 = ((res >> 12) & 7) as u32;
-                }
-            }
-            Dest::Sh => self.sh = (res & 63) as u32,
-        }
-        if op.ram != Ram::None {
-            port.request(op.ram, res, self.reg(Reg::B));
-        }
-        if op.ack {
-            uart.ack();
-        }
-        let cond = |c: Cond| match c {
-            Cond::Z => self.z,
-            Cond::C => self.c,
-            Cond::Lt => self.c ^ self.n,
-            Cond::Rvalid => response.is_some(),
-        };
-        let next = match placed.next {
-            Next::Goto(a) => a,
-            Next::Branch(c, base) => base | u16::from(cond(c)),
-            Next::DispatchOp(base) => {
-                let idx = if self.opcode & 3 == 3 {
-                    (self.opcode >> 2) & 31
-                } else {
-                    31
-                };
-                base | idx as u16
-            }
-            Next::DispatchF3(base) => base | self.f3 as u16,
-        };
-        if next == self.upc && placed.label.as_deref() == Some("halt") {
-            self.stopped = true;
-            return Some(Event::Halt);
-        }
-        self.upc = next;
-        event
-    }
 }

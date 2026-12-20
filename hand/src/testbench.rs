@@ -2,7 +2,8 @@
 
 use crate::asm::*;
 use crate::iss::{self, Iss, QueueUart, Ram as IssRam, Step};
-use crate::micro::{self, Engine, Event, Port, Program, Ram};
+use crate::micro::{self, Event, Port, Ram};
+use crate::word::{Image, Machine};
 use std::collections::VecDeque;
 
 /// Word RAM plus register file behind one request port with a fixed latency
@@ -181,7 +182,7 @@ pub struct Run {
 
 /// Boot `program` through the UART on both the engine and the ISS and
 /// compare every retirement and the final state.
-pub fn differential(prog: &Program, program: &[u32], latency: u32, max_steps: u64) -> Run {
+pub fn differential(img: &Image, program: &[u32], latency: u32, max_steps: u64) -> Run {
     let words = crate::asm::words(program);
     let rom = crate::asm::uart_boot();
     let mut iss = Iss::new(rom);
@@ -189,7 +190,7 @@ pub fn differential(prog: &Program, program: &[u32], latency: u32, max_steps: u6
         words: boot_words(&words),
         ..Default::default()
     };
-    let mut eng = Engine::new(prog, rom);
+    let mut eng = Machine::new(img, rom);
     let mut uart = iss_uart.clone();
     let mut port = RamPort::new(latency);
     let mut run = Run {
