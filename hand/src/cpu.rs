@@ -169,7 +169,7 @@ fn par(t: i64, q: P, k: i64) -> i64 {
 }
 
 pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
-    let area = (0, 0, 227, 136);
+    let area = (13, 9, 225, 136);
     let mut p = Pnr::new(area);
     // ---- Sequencer and ROM.
     let (xr, yr) = (28, 34);
@@ -391,10 +391,10 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
     let origin_w = 4 + w_p2 + w_ws;
     // ---- Host pins.
     let mut host = Vec::new();
-    p.drive("rv", (60, -1), S);
-    host.push(("rv".to_string(), (60, 0), N));
-    p.drive("hostY", (-1, ar), E);
-    host.push(("hostY".to_string(), (0, ar), W));
+    p.drive("rv", (60, area.1 - 1), S);
+    host.push(("rv".to_string(), (60, area.1), N));
+    p.drive("hostY", (area.0 - 1, ar), E);
+    host.push(("hostY".to_string(), (area.0, ar), W));
     // RAM address (result) and data (band 1) to the bottom edge.
     let ram_a_pin = (20, area.3 + 1);
     p.sink("res", ram_a_pin, N);
