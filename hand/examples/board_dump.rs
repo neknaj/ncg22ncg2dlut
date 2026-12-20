@@ -65,11 +65,12 @@ fn main() {
         .iter()
         .map(|(n, t)| {
             format!(
-                "[\"{n}\",{},{},{},{},896,0,0]",
+                "[\"{n}\",{},{},{},{},{},0,0]",
                 t.0 - x0,
                 t.1 - y0,
                 t.2,
-                t.3
+                t.3,
+                ncg2dlut_hand::cpu::PERIOD
             )
         })
         .collect();
@@ -77,7 +78,8 @@ fn main() {
     std::fs::write(
         format!("{dir}/board.json"),
         format!(
-            "{{\"width\":{w},\"height\":{h},\"period\":896,\"edges\":{edges},\"tiles\":[{}]}}",
+            "{{\"width\":{w},\"height\":{h},\"period\":{},\"edges\":{edges},\"tiles\":[{}]}}",
+            ncg2dlut_hand::cpu::PERIOD,
             tj.join(",")
         ),
     )
