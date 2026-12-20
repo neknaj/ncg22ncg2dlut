@@ -85,5 +85,32 @@ fn main() {
     )
     .unwrap();
     std::fs::write(format!("{dir}/board.cells"), cells).unwrap();
+    // Per cell: entropy of the output nibble over the 16 equally likely input
+    // nibbles (0..4 bits), stored as 1 + round(60 H), 0 when empty; and
+    // the input and output direction masks (ins << 4 | outs).
+    let mut ent = vec![0u8; w * h];
+    let mut io = vec![0u8; w * h];
+    for (&(x, y), c) in &g.cells {
+        if x < x0 || x > x1 || y < y0 || y > y1 {
+            continue;
+        }
+        let mut hist = [0u32; 16];
+        for i in 0..16 {
+            hist[(c.table[i] & c.outs) as usize] += 1;
+        }
+        let hbits: f64 = hist
+            .iter()
+            .filter(|&&k| k > 0)
+            .map(|&k| {
+                let p = k as f64 / 16.0;
+                -p * p.log2()
+            })
+            .sum();
+        let k = (y - y0) as usize * w + (x - x0) as usize;
+        ent[k] = 1 + (hbits * 60.0).round() as u8;
+        io[k] = c.ins << 4 | c.outs;
+    }
+    std::fs::write(format!("{dir}/board.entropy"), ent).unwrap();
+    std::fs::write(format!("{dir}/board.io"), io).unwrap();
     println!("wrote {dir}: board {w}x{h}");
 }
