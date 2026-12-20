@@ -10,6 +10,39 @@ use std::{
 
 fn run() -> Result<(), String> {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
+    use ncg22ncg2dlut_core::feed::Objective;
+    let planar = if args.first().is_some_and(|a| a == "--planar") && args.len() >= 3 {
+        args.remove(0);
+        Some(
+            args.remove(0)
+                .to_str()
+                .and_then(|v| {
+                    let (w, h) = v.split_once('x')?;
+                    Some((w.parse::<usize>().ok()?, h.parse::<usize>().ok()?))
+                })
+                .ok_or("expected WIDTHxHEIGHT")?,
+        )
+    } else {
+        None
+    };
+    let rounds = if planar.is_some() && args.first().is_some_and(|a| a == "--refine") {
+        args.remove(0);
+        if args.is_empty() {
+            return Err("missing iteration count".into());
+        }
+        args.remove(0)
+            .to_str()
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or("invalid --refine")?
+    } else {
+        0
+    };
+    let objective = if args.first().is_some_and(|a| a == "--ticks-first") {
+        args.remove(0);
+        Objective::Ticks
+    } else {
+        Objective::Area
+    };
     let m = if args.first().is_some_and(|a| a == "--block") && args.len() >= 3 {
         args.remove(0);
         args.remove(0)
@@ -21,7 +54,10 @@ fn run() -> Result<(), String> {
         1
     };
     if !(1..=2).contains(&args.len()) {
-        return Err("usage: ncg22ncg2dlut [--block M] PROJECT.toml [OUTPUT.ncg2dlut]".into());
+        return Err(
+            "usage: ncg22ncg2dlut [--planar WIDTHxHEIGHT [--refine N]] [--ticks-first] [--block M] PROJECT.toml [OUTPUT.ncg2dlut]"
+                .into(),
+        );
     }
     let path = Path::new(&args[0]);
     let root = path.parent().ok_or("invalid project path")?;
@@ -50,6 +86,61 @@ fn run() -> Result<(), String> {
         "reachable modules={} functions={} calls={} direct_nors={} depth={}",
         h.modules, h.functions, h.calls, h.direct_nors, h.max_depth
     );
+    if let Some((width, height)) = planar {
+        if !machine.combinational || m != 1 {
+            return Err("planar placement requires a function".into());
+        }
+        let mut search = ncg22ncg2dlut_core::feed::planar::Search::new(
+            &machine.net,
+            &machine.regions,
+            width,
+            height,
+        )
+        .ok_or("no legal routing at these dimensions")?;
+        for _ in 0..rounds {
+            let accepted = search.step();
+            let best = search.best();
+            eprintln!(
+                "round={} moves={} accepted={accepted} best={}x{} ticks={} edges={}",
+                search.rounds(),
+                search.moves(),
+                best.width,
+                best.height,
+                best.ticks,
+                best.edges
+            );
+        }
+        let f = search.finish();
+        let pins = |list: &[ncg22ncg2dlut_core::feed::planar::Port]| {
+            list.iter()
+                .map(|p| [p.side as usize, p.offset])
+                .collect::<Vec<_>>()
+        };
+        println!("ports={:?}", [pins(&f.inputs), pins(&f.outputs)]);
+        let (width, height) = (f.width as usize, f.height as usize);
+        println!(
+            "grid={width}x{height} ticks={} logic={} edges={} regions={} inputs={} outputs={}",
+            f.ticks,
+            f.logic.len(),
+            f.edges,
+            f.regions.len(),
+            machine.net.inputs,
+            machine.net.outputs.len()
+        );
+        if let Some(output) = args.get(1) {
+            let file = fs::File::create_new(output).map_err(|e| e.to_string())?;
+            let mut writer = BufWriter::new(file);
+            binary::write_with(
+                f.width,
+                f.height,
+                |x, y| f.luts[y as usize * width + x as usize],
+                |chunk| writer.write_all(chunk),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            writer.flush().map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
     let reduced;
     let net = if machine.combinational {
         &machine.net
@@ -93,16 +184,22 @@ fn run() -> Result<(), String> {
     if m != 1 && tile.is_none() {
         return Err("block does not fit a compact tile".into());
     }
-    let slices = if machine.combinational && tile.is_none() {
+    let shift = if machine.combinational && tile.is_none() {
+        ncg22ncg2dlut_core::shift::Shift::recognize(net)
+    } else {
+        None
+    };
+    let slices = if machine.combinational && tile.is_none() && shift.is_none() {
         ncg22ncg2dlut_core::slices::function(net)
     } else {
         None
     };
-    let candidate = if machine.combinational && tile.is_none() && slices.is_none() {
-        ncg22ncg2dlut_core::reduce::function(net)
-    } else {
-        None
-    };
+    let candidate =
+        if machine.combinational && tile.is_none() && slices.is_none() && shift.is_none() {
+            ncg22ncg2dlut_core::reduce::function(net)
+        } else {
+            None
+        };
     let (net, layout, periods) = if let Some((smaller, depth)) = &candidate {
         let alt = smaller.layout().map_err(|e| format!("{e:?}"))?;
         if u64::from(alt.width()) * u64::from(alt.height())
@@ -121,12 +218,35 @@ fn run() -> Result<(), String> {
     } else {
         (net, layout, net.gates.len().max(1))
     };
-    let feed = if candidate.is_some() {
+    let mut feed = if candidate.is_some() {
         ncg22ncg2dlut_core::feed::Feed::new(net)
     } else {
         None
     };
-    let (w, h) = if let Some(f) = &feed {
+    if let Some(base) = &feed
+        && let Some((alt, trials)) =
+            ncg22ncg2dlut_core::feed::Feed::hierarchy(&machine.net, &machine.regions, objective)
+    {
+        let win = alt.score(objective) < base.score(objective);
+        println!(
+            "regions={} trials={} flat={}x{}@{} hierarchy={}x{}@{} selected={}",
+            machine.regions.len(),
+            trials,
+            base.width(),
+            base.height(),
+            base.ticks,
+            alt.width(),
+            alt.height(),
+            alt.ticks,
+            if win { "hierarchy" } else { "flat" }
+        );
+        if win {
+            feed = Some(alt);
+        }
+    }
+    let (w, h) = if let Some(s) = &shift {
+        (s.width(), s.height())
+    } else if let Some(f) = &feed {
         (f.width(), f.height())
     } else if let Some(s) = &slices {
         (1, s.rows.len() as u32)
@@ -153,6 +273,14 @@ fn run() -> Result<(), String> {
                 }
             ),
             Some(t) => format!("m={} n={} logic=({},1) ports=N,E,S,W", t.m, t.n, t.width),
+            None if shift.is_some() => {
+                let s = shift.as_ref().unwrap();
+                format!(
+                    "m=1 n={} shift-left data=west result=west amount=south:{:?}",
+                    s.ticks(),
+                    (0..s.controls()).map(|j| 1 << j).collect::<Vec<u32>>()
+                )
+            }
             None if slices.is_some() => {
                 let s = slices.as_ref().unwrap();
                 format!(
@@ -189,6 +317,9 @@ fn run() -> Result<(), String> {
             w,
             h,
             |x, y| {
+                if let Some(s) = &shift {
+                    return s.lut(x, y);
+                }
                 if let Some(f) = &feed {
                     return f.lut(x, y);
                 }

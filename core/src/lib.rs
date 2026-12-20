@@ -8,6 +8,7 @@ pub mod compact;
 pub mod feed;
 pub mod memory;
 pub mod reduce;
+pub mod shift;
 pub mod slices;
 mod tracks;
 

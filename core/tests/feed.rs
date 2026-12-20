@@ -46,45 +46,57 @@ fn compare_every_output_at_declared_tick() {
                 .collect(),
         };
         let (reduced, _) = reduce::function(&net).unwrap();
-        let f = Feed::new(&reduced).unwrap();
-        let stride = f.width() as usize + 2;
-        let mut cells = vec![0u8; stride * (f.height() as usize + 2)];
-        let mut next = cells.clone();
-        let mut grid = Vec::new();
-        for y in 0..f.height() {
-            for x in 0..f.width() {
-                grid.push(((y as usize + 1) * stride + x as usize + 1, f.lut(x, y)));
+        let mut layouts = vec![Feed::new(&reduced).unwrap()];
+        if count >= 8 {
+            use ncg22ncg2dlut_core::feed::Objective;
+            for objective in [Objective::Area, Objective::Ticks] {
+                if let Some((alt, _)) =
+                    Feed::hierarchy(&net, &[(0, 6), (1, 4), (6, count)], objective)
+                {
+                    layouts.push(alt);
+                }
             }
         }
-        for input in 0u8..16 {
-            let read = |w: Wire, state: &[bool]| match w {
-                Input(j) => input >> j & 1 != 0,
-                Constant(v) => v,
-                Gate(j) => state[j],
-            };
-            let mut values = Vec::new();
-            for g in &net.gates {
-                values.push(!(read(g.left, &values) || read(g.right, &values)));
-            }
-            for _ in 0..f.ticks {
-                for i in 0..4 {
-                    cells[(i + 1) * stride] = 2 * ((input >> i) & 1);
+        for f in layouts {
+            let stride = f.width() as usize + 2;
+            let mut cells = vec![0u8; stride * (f.height() as usize + 2)];
+            let mut next = cells.clone();
+            let mut grid = Vec::new();
+            for y in 0..f.height() {
+                for x in 0..f.width() {
+                    grid.push(((y as usize + 1) * stride + x as usize + 1, f.lut(x, y)));
                 }
-                for &(j, lut) in &grid {
-                    let idx = (cells[j - stride] & 4) >> 2
-                        | (cells[j + 1] & 8) >> 2
-                        | (cells[j + stride] & 1) << 2
-                        | (cells[j - 1] & 2) << 2;
-                    next[j] = ((lut >> (4 * idx)) & 15) as u8;
-                }
-                std::mem::swap(&mut cells, &mut next);
             }
-            for (i, &w) in net.outputs.iter().enumerate() {
-                assert_eq!(
-                    cells[(f.output_start as usize + i + 1) * stride + 1] & 8 != 0,
-                    read(w, &values),
-                    "gates={count} input={input} output={i}"
-                );
+            for input in 0u8..16 {
+                let read = |w: Wire, state: &[bool]| match w {
+                    Input(j) => input >> j & 1 != 0,
+                    Constant(v) => v,
+                    Gate(j) => state[j],
+                };
+                let mut values = Vec::new();
+                for g in &net.gates {
+                    values.push(!(read(g.left, &values) || read(g.right, &values)));
+                }
+                for _ in 0..f.ticks {
+                    for i in 0..4 {
+                        cells[(i + 1) * stride] = 2 * ((input >> i) & 1);
+                    }
+                    for &(j, lut) in &grid {
+                        let idx = (cells[j - stride] & 4) >> 2
+                            | (cells[j + 1] & 8) >> 2
+                            | (cells[j + stride] & 1) << 2
+                            | (cells[j - 1] & 2) << 2;
+                        next[j] = ((lut >> (4 * idx)) & 15) as u8;
+                    }
+                    std::mem::swap(&mut cells, &mut next);
+                }
+                for (i, &w) in net.outputs.iter().enumerate() {
+                    assert_eq!(
+                        cells[(f.output_start as usize + i + 1) * stride + 1] & 8 != 0,
+                        read(w, &values),
+                        "gates={count} input={input} output={i}"
+                    );
+                }
             }
         }
     }

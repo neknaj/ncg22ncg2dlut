@@ -3,13 +3,106 @@
 use crate::{E, N, Netlist, S, W, Wire, compact::pack, route};
 use alloc::{collections::BTreeSet, vec, vec::Vec};
 
+mod cuts;
+mod search;
+
+struct Junction {
+    dest: usize,
+    center: usize,
+    above: Vec<(usize, usize)>,
+    below: Option<(usize, usize)>,
+    table: u16,
+}
+impl Junction {
+    fn new(cols: &[usize], dest: usize, table: u16) -> Self {
+        let mut above: Vec<_> = cols.iter().copied().enumerate().collect();
+        above.sort_by_key(|p| p.1);
+        // The lower input may not overwrite the track that carries the result.
+        let below = if above.len() == 4 {
+            Some(above.remove(if above[3].1 == dest { 0 } else { 3 }))
+        } else {
+            None
+        };
+        let center = match above.len() {
+            3 => above[1].1,
+            2 => dest.clamp(above[0].1, above[1].1),
+            _ => dest,
+        };
+        Self {
+            dest,
+            center,
+            above,
+            below,
+            table,
+        }
+    }
+    fn lut(&self, x: usize, vertical: bool) -> u64 {
+        let mut east = 0;
+        let mut west = 0;
+        let mut south = if vertical || self.below.is_some_and(|(_, s)| s == x) {
+            N
+        } else {
+            0
+        };
+        let c = self.center;
+        for &(_, s) in &self.above {
+            if s <= x && x < c {
+                east = if s == x { N } else { W };
+            }
+            if c < x && x <= s {
+                west = if s == x { N } else { E };
+            }
+        }
+        if x != c {
+            if x == self.dest {
+                south = if x < c { E } else { W };
+            } else if self.dest < x && x < c {
+                west = E;
+            } else if c < x && x < self.dest {
+                east = W;
+            }
+            if east | west | south == 0 {
+                return 0;
+            }
+            return pack(|i| route(i, east, E) | route(i, west, W) | route(i, south, S));
+        }
+        let dir = if self.dest == c {
+            S
+        } else if self.dest < c {
+            W
+        } else {
+            E
+        };
+        pack(|i| {
+            let mut addr = 0;
+            for &(axis, col) in &self.above {
+                let from = if col < x {
+                    W
+                } else if col > x {
+                    E
+                } else {
+                    N
+                };
+                if i & from != 0 {
+                    addr |= 1 << axis;
+                }
+            }
+            if let Some((axis, _)) = self.below
+                && i & S != 0
+            {
+                addr |= 1 << axis;
+            }
+            route(i, south, S) | if self.table >> addr & 1 != 0 { dir } else { 0 }
+        })
+    }
+}
+pub use search::Objective;
+
 enum Row {
     Input(usize),
-    Gate {
-        dest: usize,
-        terms: Terms,
-        table: Option<u8>,
-    },
+    Join(Junction),
+    Lift(usize, usize),
+    Gate { dest: usize, terms: Terms },
     Output(Option<usize>, bool),
     Empty,
 }
@@ -24,9 +117,11 @@ pub struct Feed {
 // None is a constant; polarity is its value or the inversion of a source.
 type Signal = (Option<usize>, bool);
 type Terms = Vec<(usize, bool)>;
+#[derive(Clone)]
 struct Cone {
+    origin: usize,
     terms: Terms,
-    table: Option<u8>,
+    table: Option<u16>,
 }
 
 // Enumerate exact two-wire cuts. A common pair under both operands can
@@ -85,7 +180,8 @@ fn cones(net: &Netlist) -> Option<(Vec<Cone>, Vec<Signal>)> {
         Wire::Constant(b) => Some((None, b)),
         Wire::Gate(i) => signals.get(i).copied(),
     };
-    for g in &net.gates {
+    let mut indices = Vec::new();
+    for (index, g) in net.gates.iter().enumerate() {
         let mut a = read(g.left, &signals)?;
         let mut b = read(g.right, &signals)?;
         if a > b {
@@ -96,6 +192,7 @@ fn cones(net: &Netlist) -> Option<(Vec<Cone>, Vec<Signal>)> {
         } else if a == b || a == (None, false) {
             (b.0, !b.1)
         } else {
+            indices.push(index);
             gates.push(vec![(a.0?, a.1), (b.0?, b.1)]);
             (Some(n + gates.len() - 1), false)
         };
@@ -155,8 +252,9 @@ fn cones(net: &Netlist) -> Option<(Vec<Cone>, Vec<Signal>)> {
             *s = map[*s];
         }
         live.push(Cone {
+            origin: indices[j],
             terms,
-            table: tables[j],
+            table: tables[j].map(u16::from),
         });
     }
     for (s, _) in &mut outputs {
@@ -177,6 +275,9 @@ impl Feed {
         net.layout().ok()?;
         let n = net.inputs;
         let (gates, outputs) = cones(net)?;
+        Self::place(n, &gates, &outputs, false)
+    }
+    fn place(n: usize, gates: &[Cone], outputs: &[Signal], near: bool) -> Option<Self> {
         let first = n + gates.len();
         let mut end: Vec<_> = (0..first).collect();
         for (j, gate) in gates.iter().enumerate() {
@@ -189,9 +290,20 @@ impl Feed {
                 end[i] = first + j;
             }
         }
+        let mut pos: Vec<_> = (0..first + outputs.len()).collect();
+        let mut extra = 0;
+        for (j, gate) in gates.iter().enumerate() {
+            pos[n + j] += extra;
+            if gate.table.is_some() && gate.terms.len() == 4 {
+                extra += 1;
+            }
+        }
+        for y in &mut pos[first..] {
+            *y += extra;
+        }
         let mut release = vec![Vec::new(); first];
-        let mut free = BTreeSet::new();
-        let mut columns = vec![0; first];
+        let mut free = BTreeSet::<usize>::new();
+        let mut columns = vec![0usize; first];
         let mut ready = vec![0u64; first];
         let mut spans: Vec<Vec<(usize, usize)>> = Vec::new();
         let mut rows = Vec::new();
@@ -202,12 +314,27 @@ impl Feed {
                 continue;
             }
             // A final consumer may reuse its operand's track in this very cell.
-            let dest = free.pop_first().unwrap_or_else(|| {
-                spans.push(Vec::new());
-                spans.len() - 1
-            });
+            let preferred = if near && y >= n && !gates[y - n].terms.is_empty() {
+                let terms = &gates[y - n].terms;
+                let mid = terms.iter().map(|&(s, _)| columns[s]).sum::<usize>() / terms.len();
+                let left = free.range(..=mid).next_back();
+                let right = free.range(mid..).next();
+                left.into_iter()
+                    .chain(right)
+                    .copied()
+                    .min_by_key(|&x| x.abs_diff(mid))
+            } else {
+                None
+            };
+            let dest = preferred
+                .and_then(|x| free.take(&x))
+                .or_else(|| free.pop_first())
+                .unwrap_or_else(|| {
+                    spans.push(Vec::new());
+                    spans.len() - 1
+                });
             columns[y] = dest;
-            spans[dest].push((y, end[y]));
+            spans[dest].push((pos[y], pos[end[y]]));
             if end[y] < first {
                 release[end[y]].push(dest);
             }
@@ -216,21 +343,48 @@ impl Feed {
                 ready[y] = dest as u64 + 1;
             } else {
                 let terms = &gates[y - n].terms;
+                if let Some(table) = gates[y - n].table {
+                    let cols: Vec<_> = terms.iter().map(|&(s, _)| columns[s]).collect();
+                    let join = Junction::new(&cols, dest, table);
+                    let mut t = 1;
+                    for (axis, &(s, _)) in terms.iter().enumerate() {
+                        let detour = if join.below.is_some_and(|(a, _)| a == axis) {
+                            2
+                        } else {
+                            0
+                        };
+                        t = t.max(
+                            ready[s]
+                                + (pos[y] - pos[s]
+                                    + columns[s].abs_diff(join.center)
+                                    + join.center.abs_diff(dest)
+                                    + detour) as u64,
+                        );
+                    }
+                    ready[y] = t;
+                    let lower = join.below.map(|(_, s)| Row::Lift(s, join.center));
+                    rows.push(Row::Join(join));
+                    if let Some(row) = lower {
+                        rows.push(row);
+                    }
+                    continue;
+                }
                 ready[y] = terms
                     .iter()
-                    .map(|&(s, _)| ready[s] + (y - s) as u64 + columns[s].abs_diff(dest) as u64)
+                    .map(|&(s, _)| {
+                        ready[s] + (pos[y] - pos[s]) as u64 + columns[s].abs_diff(dest) as u64
+                    })
                     .max()?;
                 rows.push(Row::Gate {
-                    table: gates[y - n].table,
                     dest,
                     terms: terms.iter().map(|&(s, inv)| (columns[s], inv)).collect(),
                 });
             }
         }
         let mut ticks = 1;
-        for (src, inv) in outputs {
+        for &(src, inv) in outputs {
             if let Some(s) = src {
-                ticks = ticks.max(ready[s] + (rows.len() - s) as u64 + columns[s] as u64);
+                ticks = ticks.max(ready[s] + (rows.len() - pos[s]) as u64 + columns[s] as u64);
             }
             rows.push(Row::Output(src.map(|s| columns[s]), inv));
         }
@@ -238,7 +392,7 @@ impl Feed {
             rows,
             spans,
             ticks,
-            output_start: first as u32,
+            output_start: (first + extra) as u32,
         })
     }
     pub fn lut(&self, x: u32, y: u32) -> u64 {
@@ -283,42 +437,19 @@ impl Feed {
                     }
                 }
             }
-            Row::Gate {
-                dest,
-                ref terms,
-                table,
-            } => {
-                if let Some(t) = table {
-                    let (a, b) = (terms[0].0, terms[1].0);
-                    // Combine at the median column, forwarding the result to dest.
-                    let join = dest.clamp(a.min(b), a.max(b));
-                    if x == join {
-                        let edge = |s| {
-                            if s < x {
-                                W
-                            } else if s > x {
-                                E
-                            } else {
-                                N
-                            }
-                        };
-                        let out = if dest < x {
-                            W
-                        } else if dest > x {
-                            E
-                        } else {
-                            S
-                        };
-                        return pack(|i| {
-                            let idx = u8::from(i & edge(a) != 0) + 2 * u8::from(i & edge(b) != 0);
-                            route(i, south, S) | if t >> idx & 1 != 0 { out } else { 0 }
-                        });
-                    }
-                    if x == dest {
-                        let input = if x < join { E } else { W };
-                        return pack(|i| route(i, input, S));
-                    }
+            Row::Join(ref j) => return j.lut(x, vertical),
+            Row::Lift(src, c) => {
+                if x == c {
+                    return pack(|i| route(i, south, S) | route(i, if src < x { W } else { E }, N));
                 }
+                if src <= x && x < c {
+                    east = if src == x { N } else { W };
+                }
+                if c < x && x <= src {
+                    west = if src == x { N } else { E };
+                }
+            }
+            Row::Gate { dest, ref terms } => {
                 if x == dest {
                     invert = true;
                 }
@@ -353,3 +484,4 @@ impl Feed {
         })
     }
 }
+pub mod planar;

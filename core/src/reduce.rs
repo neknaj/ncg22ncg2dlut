@@ -158,6 +158,21 @@ pub fn reduce(net: &Netlist) -> Result<Netlist, Error> {
 /// Share identical NORs and prune unreachable gates in topological functions.
 /// Returns the number of synchronous evaluations until all outputs settle.
 pub fn function(net: &Netlist) -> Option<(Netlist, usize)> {
+    let (base, depth, _) = ordered(net)?;
+    let mut width = base.layout().ok()?.width();
+    let mut best = None;
+    for mode in 0..4 {
+        let alt = cluster(&base, mode & 1 != 0, mode & 2 != 0);
+        let w = alt.layout().ok()?.width();
+        if w < width {
+            width = w;
+            best = Some(alt);
+        }
+    }
+    Some((best.unwrap_or(base), depth))
+}
+
+pub(crate) fn ordered(net: &Netlist) -> Option<(Netlist, usize, Vec<usize>)> {
     net.layout().ok()?;
     let mut ids = BTreeMap::new();
     let mut map = Vec::new();
@@ -166,7 +181,8 @@ pub fn function(net: &Netlist) -> Option<(Netlist, usize)> {
         Wire::Gate(i) => table.get(i).copied(),
         _ => Some(w),
     };
-    for g in &net.gates {
+    let mut original = Vec::new();
+    for (index, g) in net.gates.iter().enumerate() {
         let mut a = lookup(g.left, &map)?;
         let mut b = lookup(g.right, &map)?;
         if b < a {
@@ -176,6 +192,7 @@ pub fn function(net: &Netlist) -> Option<(Netlist, usize)> {
             b = a;
         }
         let j = *ids.entry((a, b)).or_insert_with(|| {
+            original.push(index);
             gates.push(NorGate { left: a, right: b });
             gates.len() - 1
         });
@@ -204,7 +221,8 @@ pub fn function(net: &Netlist) -> Option<(Netlist, usize)> {
     map.clear();
     let mut kept = Vec::new();
     let mut depths = Vec::new();
-    for (g, used) in gates.into_iter().zip(live) {
+    let mut origins = Vec::new();
+    for ((g, used), index) in gates.into_iter().zip(live).zip(original) {
         if used {
             let left = lookup(g.left, &map)?;
             let right = lookup(g.right, &map)?;
@@ -214,6 +232,7 @@ pub fn function(net: &Netlist) -> Option<(Netlist, usize)> {
             };
             depths.push(1 + depth(left).max(depth(right)));
             map.push(Wire::Gate(kept.len()));
+            origins.push(index);
             kept.push(NorGate { left, right });
         } else {
             map.push(Wire::Constant(false));
@@ -227,17 +246,7 @@ pub fn function(net: &Netlist) -> Option<(Netlist, usize)> {
         gates: kept,
         outputs,
     };
-    let mut width = base.layout().ok()?.width();
-    let mut best = None;
-    for mode in 0..4 {
-        let alt = cluster(&base, mode & 1 != 0, mode & 2 != 0);
-        let w = alt.layout().ok()?.width();
-        if w < width {
-            width = w;
-            best = Some(alt);
-        }
-    }
-    Some((best.unwrap_or(base), depths.into_iter().max().unwrap_or(1)))
+    Some((base, depths.into_iter().max().unwrap_or(1), origins))
 }
 
 /// Place producers close to their consumers by walking the output cones.

@@ -51,6 +51,7 @@ pub struct Storage {
 #[derive(Debug)]
 pub struct Machine {
     pub hierarchy: Hierarchy,
+    pub regions: Vec<(usize, usize)>,
     pub combinational: bool,
     pub net: Netlist,
     pub external_inputs: usize,
@@ -104,6 +105,27 @@ pub fn lower_vm(sources: &[&str], entry: &str) -> Result<Machine, String> {
             (binding.module_position.file, binding.module.form),
         );
     }
+    let slots: Vec<Vec<usize>> = project
+        .circuits()
+        .iter()
+        .map(|p| {
+            let mut v = vec![0; p.definitions.len()];
+            for range in &p.entry_ranges {
+                let mut slot = 0;
+                for j in range.definitions.clone() {
+                    v[j] = slot;
+                    slot += circuitgame2_core::syntax::circuit::definition_target_atoms(
+                        &p.syntax.forms,
+                        &p.definitions[j],
+                    )
+                    .len();
+                }
+            }
+            v
+        })
+        .collect();
+    let mut call_sites =
+        std::collections::HashMap::<(usize, usize, usize), Vec<(usize, usize)>>::new();
     let mut graph = std::collections::HashMap::<Node, Body>::new();
     for reference in &analysis.definitions {
         use circuitgame2_core::project::DefinitionBinding;
@@ -123,6 +145,22 @@ pub fn lower_vm(sources: &[&str], entry: &str) -> Result<Machine, String> {
                     .iter()
                     .position(|s| s.id.same_file(&source.id))
                     .ok_or("missing declaration source")?;
+                if form.head == Head::Func {
+                    let parsed = &project.circuits()[pos.file];
+                    let range = &parsed.entry_ranges[pos.entry];
+                    let slot = slots[pos.file][range.definitions.start + pos.definition];
+                    if let Some(child) = project.circuits()[file]
+                        .syntax
+                        .entries
+                        .iter()
+                        .position(|e| e.form == form.form)
+                    {
+                        call_sites
+                            .entry((pos.file, pos.entry, slot))
+                            .or_default()
+                            .push((file, child));
+                    }
+                }
                 body.callees
                     .push(((file, form.form), form.head == Head::Func));
             }
@@ -138,8 +176,43 @@ pub fn lower_vm(sources: &[&str], entry: &str) -> Result<Machine, String> {
                 .ok_or("missing func")?;
 
             let net = convert(func.netlist());
+            // A definition with multiple results is indexed by its first slot.
+            // Descend only when the expanded template accounts for the entire run.
+            let mut regions = Vec::new();
+            if !net.gates.is_empty()
+                && hierarchy.max_depth <= 128
+                && hierarchy.functions > 1
+                && let Ok(table) = aliases.expand_functions(WIDTH, BITS, GATES)
+            {
+                let mut pending = vec![(file, index, 0usize)];
+                while let Some((f, e, base)) = pending.pop() {
+                    let Some(template) = table.get(f, e) else {
+                        continue;
+                    };
+                    let origins = template.gate_definitions();
+
+                    let mut offset = 0;
+                    for group in origins.chunk_by(|a, b| a == b) {
+                        if let Some(&[(cf, ce)]) =
+                            call_sites.get(&(f, e, group[0])).map(Vec::as_slice)
+                            && let Some(child) = table.get(cf, ce)
+                            && child.gate_definitions().len() == group.len()
+                            && group.len() > 1
+                        {
+                            let start = base + offset;
+                            regions.push((start, start + group.len()));
+                            pending.push((cf, ce, start));
+                        }
+                        offset += group.len();
+                    }
+                }
+            }
+            regions.sort_by_key(|&(a, b)| (a, std::cmp::Reverse(b)));
+            regions.dedup();
+
             Ok(Machine {
                 hierarchy,
+                regions,
                 combinational: true,
                 external_inputs: net.inputs,
                 external_outputs: net.outputs.len(),
@@ -186,6 +259,7 @@ pub fn lower_vm(sources: &[&str], entry: &str) -> Result<Machine, String> {
             Ok(Machine {
                 hierarchy,
                 net,
+                regions: Vec::new(),
                 combinational: false,
                 external_inputs: vm.external_input_count(),
                 external_outputs,
@@ -308,6 +382,21 @@ mod tests {
                 Wire::Input(2)
             ]
         );
+    }
+
+    #[test]
+    fn nested_multi_result_calls_can_fuse() {
+        let m = lower_vm(
+            &["(using nor)
+        (func pair (in a b) (out p q) (def p (nor a b)) (def q (nor a a)))
+        (func join (in a b) (out z) (def (p q) (pair a b)) (def z (nor p q)))
+        (func top (in a b c d) (out z) (def x (join a b)) (def y (join c d)) (def z (nor x y)))"],
+            "::top",
+        )
+        .unwrap();
+        assert_eq!(m.regions, [(0, 3), (0, 2), (3, 6), (3, 5)]);
+        let t = ncg22ncg2dlut_core::compact::function(&m.net).unwrap();
+        assert_eq!((t.width, t.height, t.n), (1, 1, 1));
     }
 
     #[test]
