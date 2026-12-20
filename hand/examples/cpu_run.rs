@@ -19,7 +19,7 @@ fn main() {
     );
     let program = vec![addi(5, 0, 42), lui(6, 0x10), sd(5, 6, 0x20), 0];
     let t = std::time::Instant::now();
-    match ncg2dlut_hand::cputest::run(&cpu, &img, &program, 2, 1200) {
+    match ncg2dlut_hand::cputest::run(&cpu, &img, &program, 2, 6000) {
         Ok(o) => println!(
             "{} periods matched in {:?}, {} commits, halted {}",
             o.periods,

@@ -1,15 +1,17 @@
 //! Whole-CPU harness: the cells run the microprogram in lockstep with the
-//! encoded machine. The host serves the RAM port and the UART through pins;
-//! every period the registers, flags and SH read from the cells are compared
-//! with the machine's.
+//! encoded machine. The host serves the RAM port through pins and sends the
+//! program over the UART line; the machine's UART is the receiver's reference
+//! model, stepped with the same line samples. Every period the registers,
+//! flags, SH and the receiver's ready/error flags read from the cells are
+//! compared with the reference.
 
 use crate::cpu::{Cpu, PERIOD, down_name};
 use crate::ctl::{ROWS, col};
 use crate::grid::{E, S, Sim};
-use crate::iss::{QueueUart, Uart};
 use crate::micro::{Event, Port, Ram, Reg};
-use crate::pnr::End;
-use crate::testbench::{RamPort, boot_words};
+use crate::pnr::{End, NodeId};
+use crate::testbench::{RamPort, Rng, boot_words};
+use crate::uart::{Host, RxModel};
 use crate::word::{DOWN_BITS, Image, Machine, SIDE, field};
 
 pub struct Outcome {
@@ -31,13 +33,17 @@ pub fn run(
     let words = crate::asm::words(program);
     let rom = crate::asm::uart_boot();
     let mut m = Machine::new(img, rom);
-    let mut m_uart = QueueUart {
-        words: boot_words(&words),
-        ..Default::default()
-    };
+    let mut m_uart = RxModel::default();
     let mut m_port = RamPort::new(latency);
-    let mut hw_uart = m_uart.clone();
     let mut hw_port = RamPort::new(latency);
+    // The host sends a word once the previous one is acknowledged, frames
+    // after random idle gaps, changing the line on ticks of the sampled
+    // parity.
+    let mut to_send = boot_words(&words);
+    let mut host = Host::new();
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ u64::from(latency));
+    let line_par = (cpu.origin + cpu.rx_off).rem_euclid(2);
+    let even = move |t: i64| t + (t - line_par).rem_euclid(2);
 
     let (x0, y0, x1, y1) = cpu.p.area;
     let mut sim = Sim::new(
@@ -79,6 +85,11 @@ pub fn run(
     };
     let (rv_c, rv_d) = pin("rv");
     let (hy_c, hy_d) = pin("hostY");
+    let (rx_c, rx_d) = pin("urx");
+    let flag = |n: NodeId, net: &str| (p.end_pos(End::Node(n)), p.out_dir(n, net));
+    let rdy_c = flag(cpu.uart.r, "urdy");
+    let err_c = flag(cpu.uart.e, "uerr");
+    let mut sample = true;
 
     let mut out = Outcome {
         periods: 0,
@@ -128,9 +139,13 @@ pub fn run(
                     2 => hw_port.request(Ram::WriteMem, addr, data),
                     3 => hw_port.request(Ram::ReadReg, addr, data),
                     4 => hw_port.request(Ram::WriteReg, addr, data),
-                    5 => hw_uart.ack(),
                     _ => {}
                 }
+            }
+            if period == 1 {
+                let w = to_send.pop_front().unwrap();
+                let t0 = even(t + 200 + 2 * rng.below(300) as i64);
+                host.send(t0, w, PERIOD, &mut || 2 * rng.below(400) as i64);
             }
             if period >= 1 {
                 if steps >= max_steps || m.stopped {
@@ -166,12 +181,6 @@ pub fn run(
                 }
                 let bit = |b: u32| f >> b & 1 == 1;
                 host_y = 0;
-                if bit(crate::word::USTAT) {
-                    host_y |= hw_uart.status();
-                }
-                if bit(crate::word::UDATA) {
-                    host_y |= hw_uart.data();
-                }
                 if bit(crate::word::RDATA) {
                     host_y |= rdata;
                 }
@@ -215,6 +224,26 @@ pub fn run(
                 }
                 steps += 1;
             }
+            // The receiver's period: the sample taken at rx_off, then the
+            // update with this step's ack. Its flags must match the cells'
+            // once the update has settled.
+            if off == 1100 {
+                let acked = m_uart.ack;
+                m_uart.period(sample);
+                if acked && let Some(w) = to_send.pop_front() {
+                    let t0 = even(t + 400 + 2 * rng.below(600) as i64);
+                    host.send(t0, w, PERIOD, &mut || 2 * rng.below(400) as i64);
+                }
+            }
+            if off == 1200 {
+                let hw = (sim.out(rdy_c.0, rdy_c.1), sim.out(err_c.0, err_c.1));
+                if hw != (m_uart.ready, m_uart.error) {
+                    return Err(format!(
+                        "period {period}: UART ready/error cells {hw:?}, model {:?}",
+                        (m_uart.ready, m_uart.error)
+                    ));
+                }
+            }
             // Address (result) and data (B) streams.
             let ka = off - cpu.ram_a.2;
             if (0..128).contains(&ka) && ka % 2 == 0 && sim.out(cpu.ram_a.0, cpu.ram_a.1) {
@@ -235,6 +264,11 @@ pub fn run(
             }
         }
         // Host inputs.
+        let line = host.at(t);
+        if off == cpu.rx_off {
+            sample = line;
+        }
+        sim.set_input(rx_c, rx_d, line);
         sim.set_input(rv_c, rv_d, period >= 1 && rv);
         let ky = off - cpu.host_y0;
         sim.set_input(

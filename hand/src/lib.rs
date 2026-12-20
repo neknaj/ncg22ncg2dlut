@@ -13,4 +13,5 @@ pub mod iss;
 pub mod micro;
 pub mod pnr;
 pub mod testbench;
+pub mod uart;
 pub mod word;

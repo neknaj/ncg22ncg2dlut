@@ -1,6 +1,6 @@
 //! The whole CPU: micro-ROM and sequencer, datapath, timing chains, the word
-//! table (constants and boot ROM), the I capture for dispatch, and pins for the
-//! host: the RAM port and, for now, the UART.
+//! table (constants and boot ROM), the I capture for dispatch, the UART
+//! receiver, and pins for the host: the RAM port and the UART line.
 //!
 //! Time is counted in micro-operation periods of PERIOD ticks starting at
 //! `origin`, the tick at which the token first leaves the T chain's cell 0.
@@ -13,6 +13,7 @@ use crate::ctl::{self, Ctl};
 use crate::dp::{self, Dp};
 use crate::grid::{E, In, N, S, W};
 use crate::pnr::{End, NodeId, P, Pnr};
+use crate::uart;
 use crate::word::*;
 use std::collections::HashSet;
 
@@ -68,6 +69,9 @@ pub struct Cpu {
     pub host: Vec<(String, P, u8)>,
     /// hostY: tick (relative to the period) at which bit 0 must leave the pin.
     pub host_y0: i64,
+    /// The UART line `urx`: the receiver samples the pin's value at this tick
+    /// (relative to the period) and the next.
+    pub rx_off: i64,
     /// RAM address tap: output link and tick of bit 0 (relative to the
     /// period). RAM data tap: output link and its delay after the register
     /// read-out link (hx+1, y0+2) east.
@@ -78,6 +82,7 @@ pub struct Cpu {
     pub reg_tap: (i32, i32),
     pub reg_t0: i64,
     pub taps: Vec<(String, usize, u32)>,
+    pub uart: uart::Cells,
 }
 
 struct Tapper {
@@ -158,6 +163,29 @@ impl Tapper {
     }
 }
 
+/// Time a sink of a loop-derived net: wire count congruent to `res` modulo
+/// 128, at least the shortest path plus `slack`.
+fn timed_mod(p: &mut Pnr, net: &str, end: End, res: i64, slack: i64) -> u32 {
+    let a = p.src_pos(net);
+    let b = p.end_pos(end);
+    let steps = p.steps_to(b);
+    let need = steps
+        .get(&a)
+        .map_or(dist(a, b), |&s| (s as i64).max(dist(a, b)))
+        - 1
+        + slack;
+    let mut w = res.rem_euclid(128);
+    while w < need {
+        w += 128;
+    }
+    assert!(
+        (w - need) % 2 == 0,
+        "{net}: residue {res} has the wrong parity for {end:?}"
+    );
+    p.timed(net, end, w as u32);
+    w as u32
+}
+
 /// Fix the parity of a tick for a consumer cell: the tick at which cell q
 /// reads a chain-derived signal has the parity of q's coordinates plus k.
 fn par(t: i64, q: P, k: i64) -> i64 {
@@ -188,7 +216,7 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
     let yor = p.node(
         (c9 - 4, ar),
         'o',
-        &["tab", "nc", "c63y", "hostY"],
+        &["tab", "nc", "c63y", "hy"],
         &["src"],
         |v| vec![v.iter().any(|&b| b)],
     );
@@ -389,8 +417,15 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
     let w_ws = p.timed_auto("wseg", End::Pin(wchain.inject, N), 2) as i64;
     let origin = 3 + w_inj;
     let origin_w = 4 + w_p2 + w_ws;
+    // ---- UART receiver, in the free corner below the chains' east end,
+    // where the SIDE field leaves the ROM; only its Y stream crosses to the
+    // datapath.
+    let uc = uart::place(&mut p, 196, 121, (38, 120));
     // ---- Host pins.
     let mut host = Vec::new();
+    let rx_pin = (area.2 + 1, 127);
+    p.drive("urx", rx_pin, W);
+    host.push(("urx".to_string(), (area.2, 127), E));
     p.drive("rv", (60, area.1 - 1), S);
     host.push(("rv".to_string(), (60, area.1), N));
     p.drive("hostY", (area.0 - 1, ar), E);
@@ -419,7 +454,7 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
     let w_gpc = p.timed_auto("gpc", End::Node(dp.xg), 2) as i64;
     let w_gs = p.timed_auto("gs", End::Node(dp.xg), 2) as i64;
     let w_rz = p.timed_auto("res", End::Node(dp.z1), 4) as i64;
-    let w_fw = p.timed_auto("fwin", End::Node(dp.z1), 2) as i64;
+    let w_fw = p.timed_auto("fwin", End::Node(dp.z1), 4) as i64;
     let w_cn = p.timed_auto("cn", End::Node(dp.c1), 2) as i64;
     let w_c63 = p.timed_auto("c63", End::Node(dp.c1), 2) as i64;
     let w_n63 = p.timed_auto("n63", End::Node(dp.n1), 2) as i64;
@@ -604,6 +639,88 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
         .collect();
     tap(&mut p, &mut tp, Kind::Token, "tcap", &tc);
     tp.min_slack = 8;
+    // ---- UART timing. The line is sampled at sigma; the counters and the
+    // event latches load at sigma + 60, reading the old counter state.
+    let sigma = par(400, at(&p, uc.rb), k);
+    tap(
+        &mut p,
+        &mut tp,
+        Kind::Token,
+        "usmp",
+        &[(End::Node(uc.rb), sigma)],
+    );
+    let s2: Vec<(End, i64)> = [uc.g, uc.rot_l, uc.bg, uc.comp_l, uc.fr_l]
+        .iter()
+        .map(|&n| (End::Node(n), par(sigma + 60, at(&p, n), k)))
+        .collect();
+    tap(&mut p, &mut tp, Kind::Token, "usmp2", &s2);
+    let su: Vec<(End, i64)> = [uc.r, uc.e, uc.pub_l]
+        .iter()
+        .map(|&n| (End::Node(n), par(700, at(&p, n), k)))
+        .collect();
+    tap(&mut p, &mut tp, Kind::Token, "utok", &su);
+    // Collect loop: 128 ticks around H; A taps it two ticks short.
+    let w_ah = p.timed_auto("ua", End::Node(uc.h), 2) as i64;
+    p.timed("ucl", End::Node(uc.a), (124 - w_ah) as u32);
+    p.timed("ucl", End::Node(uc.h), 127);
+    let w_cw = p.timed_auto("ucl", End::Node(uc.hw), 2) as i64;
+    let w_rwh = p.timed_auto("urw", End::Node(uc.h), 2) as i64;
+    let win_c = par(560 - 2 - w_rwh, at(&p, uc.rw), k);
+    // The rotate window as H outputs it; it defines the collect loop's bit 0.
+    let wo = win_c + 2 + w_rwh;
+    tap(
+        &mut p,
+        &mut tp,
+        Kind::Window,
+        "uwC",
+        &[(End::Node(uc.rw), win_c)],
+    );
+    tap(
+        &mut p,
+        &mut tp,
+        Kind::Token,
+        "utI",
+        &[(End::Node(uc.a), wo + 124 - w_ah)],
+    );
+    // Word loop and its publish window.
+    p.timed("uwl", End::Node(uc.hw), 127);
+    let w_rwp = p.timed_auto("urwp", End::Node(uc.hw), 2) as i64;
+    let win_p = par(820 - 2 - w_rwp, at(&p, uc.rwp), k);
+    tap(
+        &mut p,
+        &mut tp,
+        Kind::Window,
+        "uwP",
+        &[(End::Node(uc.rwp), win_p)],
+    );
+    // Y read: hy reaches the OR at tau_yor + 2j.
+    let w_hy = p.timed_auto("hy", End::Node(yor), 2) as i64;
+    let w_uy = p.timed_auto("uy", End::Node(uc.ho), 8) as i64;
+    let t_y = tau_yor - w_hy - 2 - w_uy;
+    let w_st = p.timed_auto("ust", End::Node(uc.uy), 2) as i64;
+    tap(
+        &mut p,
+        &mut tp,
+        Kind::Token,
+        "utS",
+        &[(End::Node(uc.st), t_y - w_st - 1)],
+    );
+    tap(
+        &mut p,
+        &mut tp,
+        Kind::Token,
+        "utE",
+        &[(End::Node(uc.st), t_y - w_st + 1)],
+    );
+    // The word's bit 0 leaves HW at wo + 1 + w_cw (mod 128).
+    timed_mod(&mut p, "uwl", End::Node(uc.uy), t_y - (wo + 1 + w_cw), 4);
+    for n in [
+        "urx", "urb", "uq0", "uq1", "uq2", "uq3", "uq4", "uc0", "uc1", "uc2", "uc3", "uri", "urot",
+        "usr", "ufs", "ucs", "ucomp", "ufr", "upc", "ux", "urdy", "uerr", "upub", "ua5", "ugo",
+    ] {
+        p.bound(n, 40);
+    }
+
     // W chain start: reset 128 ticks after the start pulse reached the latch.
     // The token first passes chain position j at origin + j, so this tap is
     // timed in absolute ticks: offset by -origin.
@@ -625,8 +742,8 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
     }
 
     // Host data into the Y OR: bit j must leave the pin at host_y0 + 2j.
-    let w_host = p.timed_auto("hostY", End::Node(yor), 4) as i64;
-    let host_y0 = tau_yor - w_host;
+    let w_host = p.timed_auto("hostY", End::Node(uc.ho), 4) as i64;
+    let host_y0 = tau_yor - w_hy - 1 - w_host;
 
     // Fields and levels are untimed but must arrive within the period's
     // budget (see PERIOD).
@@ -652,6 +769,7 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
     // at g0 - w_x; band 0's head reads bit 0 at that tick minus 16.
     let reg_t0 = g0 - w_x - 16;
     let _ = (w_ra, w_rd);
+    let rx_off = sigma - p.wires_to("urx", End::Node(uc.rb)) as i64;
     Cpu {
         dp,
         ctl,
@@ -662,6 +780,7 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
         a0,
         host,
         host_y0,
+        rx_off,
         ram_a: ((ram_a_pin.0, ram_a_pin.1 - 1), S, a0 + 1 + w_ra),
         // The tap at the east-lane cell hx+40 copies the stream leaving
         // hx+1 39 ticks later.
@@ -669,6 +788,7 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
         reg_tap: (hx, y0),
         reg_t0,
         taps,
+        uart: uc,
         p,
     }
 }

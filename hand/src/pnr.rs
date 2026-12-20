@@ -746,11 +746,31 @@ impl Pnr {
             )
         });
         self.pres = 0.5;
-        for it in 0..self.max_iters {
+        let iters = std::env::var("PNR_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(self.max_iters);
+        // When few links stay shared, also reroute the nets around them, in a
+        // radius that grows while the count does not fall.
+        let (mut best, mut stall) = (usize::MAX, 0usize);
+        for it in 0..iters {
             let over: HashSet<L> = self.overused().into_iter().collect();
+            let radius = if over.len() <= 12 && stall >= 4 {
+                (2 + 2 * (stall / 4) as i32).min(12)
+            } else {
+                0
+            };
+            let near = |l: &L| {
+                over.iter()
+                    .any(|o| (o.0.0 - l.0.0).abs() + (o.0.1 - l.0.1).abs() <= radius)
+            };
             let mut failed = Vec::new();
             for &n in &order {
-                let touches = it == 0 || self.nets[n].tree.keys().any(|l| over.contains(l));
+                let touches = it == 0
+                    || self.nets[n]
+                        .tree
+                        .keys()
+                        .any(|l| over.contains(l) || (radius > 0 && near(l)));
                 if !touches {
                     continue;
                 }
@@ -774,6 +794,11 @@ impl Pnr {
             }
             if over.is_empty() {
                 return;
+            }
+            if over.len() < best {
+                (best, stall) = (over.len(), 0);
+            } else {
+                stall += 1;
             }
             for l in over {
                 *self.hist.entry(l).or_insert(0.0) += 1.0;
