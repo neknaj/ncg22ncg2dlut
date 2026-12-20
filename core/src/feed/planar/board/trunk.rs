@@ -275,7 +275,15 @@ pub(super) fn connect_planned(
     });
     place(tiles, &mut order, 2);
     if order.len() > 128 {
-        let mut best = (usize::MAX, cols, Vec::new());
+        // Slot packing and exchange apply to the free-standing board. The
+        // RAM bus search calls this once per candidate and keeps one
+        // tile per slot.
+        let widths: &[usize] = if floor == 0 && reads.is_empty() {
+            &[0, 32, 48, 64, 96]
+        } else {
+            &[0]
+        };
+        let mut best = (usize::MAX, cols, Vec::new(), 0);
         let alt = clusters(tiles);
         for order in [&order, &alt] {
             for c in if logic > 0 {
@@ -287,7 +295,9 @@ pub(super) fn connect_planned(
             } else {
                 [cols, 16, 24, 32, 48, 64, 96, 128, 160, 192, 224, 256]
             } {
-                for mode in 0..if logic > 0 { 6 } else { 4 } {
+                for (mode, pack) in (0..if logic > 0 { 6 } else { 4 })
+                    .flat_map(|m| widths.iter().map(move |&p| (m, p)))
+                {
                     let mut ids = order.clone();
                     if mode >= 4 {
                         ids.sort_by_key(|&i| {
@@ -321,13 +331,40 @@ pub(super) fn connect_planned(
                             ids[k] = i;
                         }
                     }
-                    if let Some((w, h, _)) =
-                        layout(tiles, logic, input, output, c, &ids, true, (south, reads))
-                        && w.max(floor) * h < best.0
+                    if let Some((w, h, _)) = layout(
+                        tiles,
+                        logic,
+                        input,
+                        output,
+                        c,
+                        &fill(tiles, &ids, pack, false),
+                        true,
+                        (south, reads),
+                    ) && w.max(floor) * h < best.0
                     {
-                        best = (w.max(floor) * h, c, ids);
+                        best = (w.max(floor) * h, c, ids, pack);
                     }
                 }
+            }
+        }
+        let mut slots = fill(tiles, &best.2, best.3, false);
+        if best.3 > 0 {
+            // Registers placed beside the logic they serve waste the rest
+            // of a tall row but shorten most signals.
+            let mut trial = fill(tiles, &order, best.3, true);
+            refine(tiles, input, output, best.1, &mut trial, best.3);
+            if let Some((w, h, _)) = layout(
+                tiles,
+                logic,
+                input,
+                output,
+                best.1,
+                &trial,
+                true,
+                (south, reads),
+            ) && w * h < best.0
+            {
+                slots = trial;
             }
         }
         return layout(
@@ -336,7 +373,7 @@ pub(super) fn connect_planned(
             input,
             output,
             best.1,
-            &best.2,
+            &slots,
             false,
             (south, reads),
         )?
@@ -348,11 +385,196 @@ pub(super) fn connect_planned(
         input,
         output,
         cols,
-        &order,
+        &fill(tiles, &order, 0, false),
         false,
         (south, reads),
     )?
     .2
+}
+// Escape columns on one side. Inputs descend from the channel and
+// outputs ascend to it, so each pair can share one column.
+fn edge(t: &Tile, side: Side) -> usize {
+    let count = |pins: &[(Port, Wire)]| pins.iter().filter(|(p, _)| p.side == side).count();
+    count(&t.inputs).max(count(&t.outputs))
+}
+fn span(t: &Tile) -> usize {
+    t.width + edge(t, Side::West) + edge(t, Side::East)
+}
+// A slot holds tiles side by side up to `limit` cells; each keeps its
+// own escape columns. Unless `mixed`, a slot holds similar heights.
+fn fill(tiles: &[Tile], order: &[usize], limit: usize, mixed: bool) -> Vec<Vec<usize>> {
+    let mut slots: Vec<Vec<usize>> = Vec::new();
+    let (mut used, mut tall) = (0, 0);
+    for &i in order {
+        let t = &tiles[i];
+        let high = t.luts.len() / t.width;
+        if used == 0 || used + span(t) > limit || !mixed && 2 * high.min(tall) < high.max(tall) {
+            slots.push(Vec::new());
+            used = 0;
+            tall = high;
+        }
+        used += span(t);
+        slots.last_mut().unwrap().push(i);
+    }
+    slots
+}
+// Threshold-accepting moves and exchanges of tiles between slots. The
+// cost is the half perimeter of each signal in columns and routing
+// channels. Signals with more than 64 pins, such as clocks, are ignored.
+fn refine(
+    tiles: &[Tile],
+    input: &[Wire],
+    output: &[Wire],
+    cols: usize,
+    slots: &mut Vec<Vec<usize>>,
+    limit: usize,
+) {
+    let rows = slots.len().div_ceil(cols);
+    slots.resize(rows * cols, Vec::new());
+    let place = |k: usize| {
+        let r = k / cols;
+        (
+            if r.is_multiple_of(2) {
+                k % cols
+            } else {
+                cols - 1 - k % cols
+            },
+            2 * r + 1,
+        )
+    };
+    // Pin: tile and channel offset, or a fixed (column, channel).
+    let mut ids = BTreeMap::new();
+    let mut nets: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+    let mut of = vec![Vec::new(); tiles.len()];
+    let none = usize::MAX;
+    for (list, row) in [(input, 0), (output, 2 * rows + 1)] {
+        for (i, &s) in list.iter().enumerate() {
+            let n = *ids.entry(s).or_insert_with(|| {
+                nets.push(Vec::new());
+                nets.len() - 1
+            });
+            nets[n].push((none, i * cols / list.len(), row));
+        }
+    }
+    for (i, t) in tiles.iter().enumerate() {
+        for &(p, s) in t.inputs.iter().chain(&t.outputs) {
+            if matches!(s, Wire::Constant(_)) {
+                continue;
+            }
+            let n = *ids.entry(s).or_insert_with(|| {
+                nets.push(Vec::new());
+                nets.len() - 1
+            });
+            nets[n].push((i, 0, usize::from(p.side == Side::South)));
+            of[i].push(n);
+        }
+    }
+    for v in &mut of {
+        v.sort_unstable();
+        v.dedup();
+        v.retain(|&n| nets[n].len() <= 64);
+    }
+    let mut at = vec![0; tiles.len()];
+    let mut used = vec![0; slots.len()];
+    for (k, v) in slots.iter().enumerate() {
+        for &i in v {
+            at[i] = k;
+            used[k] += span(&tiles[i]);
+        }
+    }
+    let cost = |n: usize, at: &[usize]| {
+        let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0, usize::MAX, 0);
+        for &(i, c, r) in &nets[n] {
+            let (x, y) = if i == none {
+                (c, r)
+            } else {
+                let (x, y) = place(at[i]);
+                (x, y + r)
+            };
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+        (3 * (x1 - x0) + 2 * (y1 - y0)) as i64
+    };
+    let mut seed = 0x9E3779B97F4A7C15u64;
+    let mut random = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as usize % n
+    };
+    let total = 8000 * tiles.len();
+    let mut touched = Vec::new();
+    let serpentine =
+        |r: usize, c: usize| r * cols + if r.is_multiple_of(2) { c } else { cols - 1 - c };
+    for step in 0..total {
+        let a = random(tiles.len());
+        let ka = at[a];
+        let kb = if random(4) == 0 {
+            random(slots.len())
+        } else {
+            // A nearby slot in either axis.
+            let (c, y) = place(ka);
+            let r = (y / 2 + random(5)).saturating_sub(2).min(rows - 1);
+            let c = (c + random(5)).saturating_sub(2).min(cols - 1);
+            serpentine(r, c)
+        };
+        if ka == kb {
+            continue;
+        }
+        let sa = span(&tiles[a]);
+        // Either move `a` into free space or exchange it with `b`.
+        let swap = used[kb] + sa > limit || (!slots[kb].is_empty() && random(2) == 0);
+        if swap && slots[kb].is_empty() {
+            continue;
+        }
+        let b = if swap {
+            slots[kb][random(slots[kb].len())]
+        } else {
+            a
+        };
+        let sb = span(&tiles[b]);
+        if swap
+            && (used[ka] - sa + sb > limit.max(used[ka])
+                || used[kb] - sb + sa > limit.max(used[kb]))
+        {
+            continue;
+        }
+        touched.clear();
+        touched.extend_from_slice(&of[a]);
+        if swap {
+            touched.extend_from_slice(&of[b]);
+            touched.sort_unstable();
+            touched.dedup();
+        }
+        let old: i64 = touched.iter().map(|&n| cost(n, &at)).sum();
+        at[a] = kb;
+        if swap {
+            at[b] = ka;
+        }
+        let new: i64 = touched.iter().map(|&n| cost(n, &at)).sum();
+        let cool = ((total - step) as u64 * 1024 / total as u64).pow(3) >> 20;
+        if new - old > (40 * cool / 1024) as i64 {
+            at[b] = kb;
+            at[a] = ka;
+            continue;
+        }
+        let pa = slots[ka].iter().position(|&i| i == a).unwrap();
+        let pb = slots[kb].iter().position(|&i| i == b).unwrap_or(0);
+        if swap {
+            slots[ka][pa] = b;
+            slots[kb][pb] = a;
+            used[ka] = used[ka] - sa + sb;
+            used[kb] = used[kb] - sb + sa;
+        } else {
+            slots[ka].remove(pa);
+            slots[kb].push(a);
+            used[ka] -= sa;
+            used[kb] += sa;
+        }
+    }
 }
 fn layout(
     tiles: &[Tile],
@@ -360,18 +582,27 @@ fn layout(
     input: &[Wire],
     output: &[Wire],
     cols: usize,
-    order: &[usize],
+    slots: &[Vec<usize>],
     estimate: bool,
     (plan, reads): (&Planner<'_>, &[(Wire, usize)]),
 ) -> Option<(usize, usize, Option<Board>)> {
-    let rows = tiles.len().div_ceil(cols);
     let mut column = vec![0; tiles.len() + 1];
     let mut width = vec![0; cols];
+    let rows = slots.len().div_ceil(cols).max(1);
     let mut height = vec![0; rows];
     let mut origins = vec![(0, 0); tiles.len()];
+    let mut offset = vec![0; tiles.len()];
     let mut channel = vec![0; tiles.len()];
     // Serpentine order keeps neighbours together at row boundaries.
-    for (k, &i) in order.iter().enumerate() {
+    let mut used = vec![0; slots.len()];
+    for (k, &i) in slots
+        .iter()
+        .enumerate()
+        .flat_map(|(k, v)| v.iter().map(move |i| (k, i)))
+    {
+        let t = &tiles[i];
+        offset[i] = used[k];
+        used[k] += span(t);
         let r = k / cols;
         let c = if r.is_multiple_of(2) {
             k % cols
@@ -380,16 +611,8 @@ fn layout(
         };
         column[i] = c;
         channel[i] = 2 * r + 1;
-        let t = &tiles[i];
-        let n = |side| {
-            // Inputs descend from the channel and outputs ascend to it.
-            // Each pair can share one column even at different offsets.
-            let count = |pins: &[(Port, Wire)]| pins.iter().filter(|(p, _)| p.side == side).count();
-            count(&t.inputs).max(count(&t.outputs))
-        };
-        let left = n(Side::West);
-        origins[i].0 = left;
-        width[c] = width[c].max(t.width + left + n(Side::East));
+        origins[i].0 = offset[i] + edge(t, Side::West);
+        width[c] = width[c].max(used[k]);
         height[r] = height[r].max(t.luts.len() / t.width);
     }
     let last = 2 * rows + 1;
@@ -439,7 +662,7 @@ fn layout(
     }
     for (i, t) in tiles.iter().enumerate() {
         for (list, is_out) in [(&t.inputs, false), (&t.outputs, true)] {
-            let (mut left, mut right) = (0, origins[i].0 + t.width);
+            let (mut left, mut right) = (offset[i], origins[i].0 + t.width);
             for &(port, s) in list {
                 let x = match port.side {
                     Side::North | Side::South => origins[i].0 + port.offset,
