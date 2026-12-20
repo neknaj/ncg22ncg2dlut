@@ -57,6 +57,8 @@ pub struct Sink {
     pub wires: Option<u32>,
     /// Wire cells used once routed.
     pub got: Option<u32>,
+    /// Most wire cells allowed, for an untimed sink.
+    pub max: Option<u32>,
     last: Option<L>,
 }
 
@@ -110,7 +112,7 @@ impl Pnr {
             hist: HashMap::default(),
             fixed: HashSet::default(),
             pres: 0.5,
-            max_iters: 60,
+            max_iters: 200,
             verbose: false,
         }
     }
@@ -171,6 +173,7 @@ impl Pnr {
                 port: k,
                 wires: None,
                 got: None,
+                max: None,
                 last: None,
             });
         }
@@ -202,6 +205,7 @@ impl Pnr {
             port: 0,
             wires: None,
             got: None,
+            max: None,
             last: None,
         });
         n
@@ -227,6 +231,78 @@ impl Pnr {
             .find(|s| s.end == end)
             .and_then(|s| s.got)
             .unwrap_or_else(|| panic!("net {name} not routed to {end:?}"))
+    }
+
+    /// Steps from every reachable cell to `q`, around cells whose links are
+    /// all held by arrays.
+    pub fn steps_to(&mut self, q: P) -> std::collections::HashMap<P, u32> {
+        self.compute_fixed();
+        let blocked = |s: &Self, c: P| -> bool {
+            let outs = DIRS.iter().filter(|&&d| s.fixed.contains(&(c, d))).count();
+            outs == 4 || !s.passable(c)
+        };
+        let mut d: std::collections::HashMap<P, u32> = std::collections::HashMap::new();
+        let mut q2 = std::collections::VecDeque::new();
+        d.insert(q, 0);
+        q2.push_back(q);
+        while let Some(c) = q2.pop_front() {
+            let k = d[&c];
+            for dir in DIRS {
+                let n = head((c, dir));
+                if d.contains_key(&n) || (blocked(self, n) && !self.inside_pinrow(n)) {
+                    continue;
+                }
+                d.insert(n, k + 1);
+                q2.push_back(n);
+            }
+        }
+        d
+    }
+
+    /// Pin cells just outside the area still count as reachable sources.
+    fn inside_pinrow(&self, c: P) -> bool {
+        let (x0, y0, x1, y1) = self.area;
+        c.0 >= x0 - 1 && c.0 <= x1 + 1 && c.1 >= y0 - 1 && c.1 <= y1 + 1 && !self.inside(c)
+    }
+
+    /// Set a timed sink to the shortest wire count its cells allow plus
+    /// `slack` (even), and return it.
+    pub fn timed_auto(&mut self, name: &str, end: End, slack: u32) -> u32 {
+        assert!(slack % 2 == 0, "slack keeps parity");
+        let n = self.id(name);
+        let a = self.src_cell(n);
+        let b = self.end_cell(end);
+        let steps = self.steps_to(b);
+        let k = steps
+            .get(&a)
+            .copied()
+            .unwrap_or_else(|| panic!("{name}: {a:?} cannot reach {b:?}"));
+        let w = k.max(dist(a, b)).saturating_sub(1) + slack;
+        self.timed(name, end, w);
+        w
+    }
+
+    /// Cell of a net's source.
+    pub fn src_pos(&self, name: &str) -> P {
+        self.src_cell(self.id(name))
+    }
+
+    /// Cell of an end.
+    pub fn end_pos(&self, e: End) -> P {
+        self.end_cell(e)
+    }
+
+    /// A direction in which node `node` drives net `net`, after compile.
+    pub fn out_dir(&self, node: NodeId, net: &str) -> u8 {
+        let n = self.id(net);
+        let k = self.nodes[node]
+            .outs
+            .iter()
+            .position(|&x| x == n)
+            .expect("not an output");
+        let m = self.nodes[node].out_dirs[k];
+        assert!(m != 0, "net {net} leaves node {node} nowhere");
+        m & m.wrapping_neg()
     }
 
     /// Fewest wire cells from the source to any sink.
@@ -265,7 +341,7 @@ impl Pnr {
     }
 
     /// Links held by arrays already in the grid: driven or read by them.
-    fn compute_fixed(&mut self) {
+    pub fn compute_fixed(&mut self) {
         let mut f = HashSet::default();
         for (&c, cell) in &self.g.cells {
             for d in DIRS {
@@ -424,6 +500,17 @@ impl Pnr {
 
     /// Cheapest path with exactly `k` wire cells.
     fn search_exact(&self, net: NetId, sink: &Sink, k: u32) -> Option<Vec<(L, Option<L>, u32)>> {
+        self.search_len(net, sink, k, true)
+    }
+
+    /// Cheapest path with exactly k wire cells, or at most k when not exact.
+    fn search_len(
+        &self,
+        net: NetId,
+        sink: &Sink,
+        k: u32,
+        exact: bool,
+    ) -> Option<Vec<(L, Option<L>, u32)>> {
         let src = self.src_cell(net);
         let goal = self.end_cell(sink.end);
         type St = (L, u32);
@@ -451,13 +538,22 @@ impl Pnr {
             }
         }
         let mut settled: HashSet<St> = HashSet::default();
+        // Bounded search: a link already settled at no greater depth, at no
+        // greater cost, dominates.
+        let mut shallowest: HashMap<L, u32> = HashMap::default();
         while let Some((Reverse(_), l, depth)) = heap.pop() {
             let st = (l, depth);
             if !settled.insert(st) {
                 continue;
             }
+            if !exact {
+                if shallowest.get(&l).is_some_and(|&d| d <= depth) {
+                    continue;
+                }
+                shallowest.insert(l, depth);
+            }
             let c = best[&st];
-            if depth == k && self.accepts(sink, l) {
+            if (depth == k || !exact) && self.accepts(sink, l) {
                 let mut path = Vec::new();
                 let mut cur = Some(st);
                 while let Some(s) = cur {
@@ -534,11 +630,13 @@ impl Pnr {
         }
     }
 
-    /// Route all sinks of a net; false when a sink has no path at all.
+    /// Route all sinks of a net; false when a sink has no path at all. Sink
+    /// orders are tried in turn: longest timed first, then least slack first.
     fn route_one(&mut self, net: NetId) -> bool {
-        let mut order: Vec<usize> = (0..self.nets[net].sinks.len()).collect();
         let src = self.src_cell(net);
-        order.sort_by_key(|&s| {
+        let n = self.nets[net].sinks.len();
+        let mut a: Vec<usize> = (0..n).collect();
+        a.sort_by_key(|&s| {
             let sk = &self.nets[net].sinks[s];
             (
                 sk.wires.is_none(),
@@ -546,16 +644,56 @@ impl Pnr {
                 dist(src, self.end_cell(sk.end)),
             )
         });
+        let mut b: Vec<usize> = (0..n).collect();
+        b.sort_by_key(|&s| {
+            let sk = &self.nets[net].sinks[s];
+            let d = dist(src, self.end_cell(sk.end)) as i64;
+            (sk.wires.is_none(), sk.wires.map_or(0, |k| k as i64 - d), d)
+        });
+        let verbose = self.verbose;
+        self.verbose = false;
+        let ok = self.route_order(net, &a) || {
+            self.rip_up(net);
+            self.route_order(net, &b)
+        };
+        self.verbose = verbose;
+        if !ok && verbose {
+            self.rip_up(net);
+            self.route_order(net, &a);
+        }
+        ok
+    }
+
+    fn route_order(&mut self, net: NetId, order: &[usize]) -> bool {
+        let order = order.to_vec();
         let mut ok = true;
         for s in order {
             let sink = self.nets[net].sinks[s].clone();
-            let path = match sink.wires {
-                None => self.search(net, &sink),
-                Some(k) => self.search_exact(net, &sink, k),
+            let path = match (sink.wires, sink.max) {
+                (None, None) => self.search(net, &sink),
+                (None, Some(m)) => self
+                    .search(net, &sink)
+                    .filter(|p| p.last().is_none_or(|x| x.2 <= m))
+                    .or_else(|| self.search_len(net, &sink, m, false)),
+                (Some(k), _) => self.search_exact(net, &sink, k),
             };
             let Some(path) = path else {
                 if self.verbose {
-                    eprintln!("no path for {} -> {:?}", self.nets[net].name, sink.end);
+                    eprintln!(
+                        "no path for {} -> {:?} ({:?} -> {:?}, wires {:?})",
+                        self.nets[net].name,
+                        sink.end,
+                        self.src_cell(net),
+                        self.end_cell(sink.end),
+                        sink.wires
+                    );
+                    if let Some(k) = sink.wires {
+                        let alt: Vec<u32> = (1..12)
+                            .map(|i| k + 2 * i)
+                            .filter(|&k2| self.search_exact(net, &sink, k2).is_some())
+                            .collect();
+                        eprintln!("  longer lengths that work: {alt:?}");
+                    }
                 }
                 ok = false;
                 continue;
@@ -622,8 +760,13 @@ impl Pnr {
                 }
             }
             if !failed.is_empty() {
-                eprintln!("{}", self.debug_view());
-                panic!("no path at all for {failed:?}");
+                let view = self.debug_view();
+                if let Ok(f) = std::env::var("PNR_DUMP") {
+                    std::fs::write(f, &view).unwrap();
+                } else {
+                    eprintln!("{view}");
+                }
+                panic!("no path at all for {failed:?} (iteration {it})");
             }
             let over = self.overused();
             if self.verbose {
@@ -635,7 +778,7 @@ impl Pnr {
             for l in over {
                 *self.hist.entry(l).or_insert(0.0) += 1.0;
             }
-            self.pres *= 1.6;
+            self.pres = (self.pres * 1.6).min(1000.0);
         }
         let over = self.overused();
         let names: HashSet<String> = over
@@ -658,10 +801,127 @@ impl Pnr {
                 .collect();
             eprintln!("shared {l:?}: {ns:?}");
         }
+        if let Ok(f) = std::env::var("PNR_DUMP") {
+            std::fs::write(f, self.debug_view()).unwrap();
+        }
         panic!(
             "routing did not converge: {} links shared by {names:?}",
             over.len()
         );
+    }
+
+    /// A hash of the routing problem: nets, ends, wire counts, nodes and the
+    /// fixed cells. A saved routing applies only to the same problem.
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        self.area.hash(&mut h);
+        for n in &self.nets {
+            n.name.hash(&mut h);
+            format!("{:?}", n.src).hash(&mut h);
+            for s in &n.sinks {
+                format!("{:?} {} {:?} {:?}", s.end, s.port, s.wires, s.max).hash(&mut h);
+            }
+        }
+        for n in &self.nodes {
+            (n.at, n.tag, &n.ins, &n.outs).hash(&mut h);
+        }
+        let mut cells: Vec<(P, u8, char)> = self
+            .g
+            .cells
+            .iter()
+            .map(|(&p, c)| (p, c.outs, c.tag))
+            .collect();
+        cells.sort();
+        cells.hash(&mut h);
+        h.finish()
+    }
+
+    /// Bound the wire count of every untimed sink of a net.
+    pub fn bound(&mut self, name: &str, max: u32) {
+        let n = self.id(name);
+        for s in &mut self.nets[n].sinks {
+            if s.wires.is_none() {
+                s.max = Some(max);
+            }
+        }
+    }
+
+    /// Each routed sink of a net: its end, the link entering it and its wire
+    /// count.
+    pub fn sink_links(&self, name: &str) -> Vec<(End, L, u32)> {
+        let n = self.id(name);
+        self.nets[n]
+            .sinks
+            .iter()
+            .filter_map(|s| Some((s.end, s.last?, s.got?)))
+            .collect()
+    }
+
+    /// Save the routed trees.
+    pub fn save_routes(&self, path: &str) {
+        use std::fmt::Write;
+        let mut s = format!("{}\n", self.fingerprint());
+        for (i, n) in self.nets.iter().enumerate() {
+            for (&l, &(par, d)) in &n.tree {
+                let (px, py, pd) = par.map_or((0, 0, 0), |p| (p.0.0, p.0.1, p.1));
+                writeln!(
+                    s,
+                    "t {i} {} {} {} {} {px} {py} {pd} {d}",
+                    l.0.0,
+                    l.0.1,
+                    l.1,
+                    u8::from(par.is_some())
+                )
+                .unwrap();
+            }
+            for (k, sk) in n.sinks.iter().enumerate() {
+                if let (Some(g), Some(l)) = (sk.got, sk.last) {
+                    writeln!(s, "s {i} {k} {g} {} {} {}", l.0.0, l.0.1, l.1).unwrap();
+                }
+            }
+        }
+        std::fs::write(path, s).unwrap();
+    }
+
+    /// Restore saved trees if they were made for this problem.
+    pub fn load_routes(&mut self, path: &str) -> bool {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let mut lines = text.lines();
+        if lines.next().and_then(|l| l.parse::<u64>().ok()) != Some(self.fingerprint()) {
+            return false;
+        }
+        for line in lines {
+            let v: Vec<i64> = line[2..].split(' ').map(|x| x.parse().unwrap()).collect();
+            let n = v[0] as usize;
+            if line.starts_with('t') {
+                let l = ((v[1] as i32, v[2] as i32), v[3] as u8);
+                let par = (v[4] == 1).then_some(((v[5] as i32, v[6] as i32), v[7] as u8));
+                self.nets[n].tree.insert(l, (par, v[8] as u32));
+            } else {
+                let k = v[1] as usize;
+                let l = ((v[3] as i32, v[4] as i32), v[5] as u8);
+                let sk = &mut self.nets[n].sinks[k];
+                sk.got = Some(v[2] as u32);
+                sk.last = Some(l);
+                if let End::Node(id) = sk.end {
+                    let port = sk.port;
+                    self.nodes[id].in_dir[port] = Some(opposite(l.1));
+                }
+            }
+        }
+        true
+    }
+
+    /// Route, or reuse a routing saved at `cache` for the same problem.
+    pub fn route_cached(&mut self, cache: &str) {
+        if self.load_routes(cache) {
+            return;
+        }
+        self.route_all();
+        self.save_routes(cache);
     }
 
     /// Write the routed wires and the nodes into the grid.

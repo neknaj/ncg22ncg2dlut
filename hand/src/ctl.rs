@@ -175,8 +175,8 @@ pub fn build(p: &mut Pnr, img: &Image, xr: i32, yr: i32) -> Ctl {
     p.sink("side", (xr - 2, yr), N);
     p.sink("side", (xr + COLS + 1, yr), N);
     for k in 0..4 {
-        p.sink(&format!("sel{k}"), (xr, yr + ROWS + 1 + k), W);
-        p.sink(&format!("tsel{k}"), (xr, yr - 2 - k), W);
+        p.sink(&format!("vs{k}"), (xr, yr + ROWS + 1 + k), W);
+        p.sink(&format!("tvs{k}"), (xr, yr - 2 - k), W);
     }
     // Address logic, above the up-bit outputs.
     let ya = ytop - 4;
@@ -194,7 +194,7 @@ pub fn build(p: &mut Pnr, img: &Image, xr: i32, yr: i32) -> Ctl {
         (x0 + 40, ya),
         'c',
         &["u11", "Z", "u12", "rv"],
-        &["c1"],
+        &["cq1"],
         |v| vec![(v[0] && v[1]) || (v[2] && v[3])],
     );
     nd(
@@ -202,7 +202,7 @@ pub fn build(p: &mut Pnr, img: &Image, xr: i32, yr: i32) -> Ctl {
         (x0 + 46, ya),
         'c',
         &["u13", "C", "u14", "Nf"],
-        &["c2"],
+        &["cq2"],
         |v| vec![(v[0] && v[1]) || (v[2] && (v[1] ^ v[3]))],
     );
     nd(
@@ -210,14 +210,14 @@ pub fn build(p: &mut Pnr, img: &Image, xr: i32, yr: i32) -> Ctl {
         (x0 + 34, ya),
         'd',
         &["u9", "idx0", "u10", "f30"],
-        &["d0"],
+        &["dq0"],
         |v| vec![(v[0] && v[1]) || (v[2] && v[3])],
     );
     nd(
         p,
         (x0 + 38, ya - 3),
         's',
-        &["u0", "d0", "c1", "c2"],
+        &["u0", "dq0", "cq1", "cq2"],
         &["side"],
         |v| vec![v.iter().any(|&b| b)],
     );
@@ -226,7 +226,7 @@ pub fn build(p: &mut Pnr, img: &Image, xr: i32, yr: i32) -> Ctl {
         (x0 + 22, ya),
         'e',
         &["u9", "idx1", "u10", "f31"],
-        &["e1"],
+        &["eq1"],
         |v| vec![(v[0] && v[1]) || (v[2] && v[3])],
     );
     nd(
@@ -234,30 +234,40 @@ pub fn build(p: &mut Pnr, img: &Image, xr: i32, yr: i32) -> Ctl {
         (x0 + 28, ya),
         'e',
         &["u9", "idx2", "u10", "f32"],
-        &["e2"],
+        &["eq2"],
         |v| vec![(v[0] && v[1]) || (v[2] && v[3])],
     );
-    nd(p, (x0 + 22, ya - 3), 'a', &["u1", "e1"], &["a1"], |v| {
+    nd(p, (x0 + 22, ya - 3), 'a', &["u1", "eq1"], &["va1"], |v| {
         vec![v[0] || v[1]]
     });
-    nd(p, (x0 + 28, ya - 3), 'a', &["u2", "e2"], &["a2"], |v| {
+    nd(p, (x0 + 28, ya - 3), 'a', &["u2", "eq2"], &["va2"], |v| {
         vec![v[0] || v[1]]
     });
-    nd(p, (x0 + 12, ya), 'a', &["u3", "u9", "idx3"], &["a3"], |v| {
-        vec![v[0] || (v[1] && v[2])]
-    });
-    nd(p, (x0 + 16, ya), 'a', &["u4", "u9", "idx4"], &["a4"], |v| {
-        vec![v[0] || (v[1] && v[2])]
-    });
+    nd(
+        p,
+        (x0 + 12, ya),
+        'a',
+        &["u3", "u9", "idx3"],
+        &["ra3"],
+        |v| vec![v[0] || (v[1] && v[2])],
+    );
+    nd(
+        p,
+        (x0 + 16, ya),
+        'a',
+        &["u4", "u9", "idx4"],
+        &["ra4"],
+        |v| vec![v[0] || (v[1] && v[2])],
+    );
     // Variant latches.
     let mut vlatch = Vec::new();
     let mut tlatch = Vec::new();
     for k in 0..4i32 {
-        let sel = format!("sel{k}");
+        let sel = format!("vs{k}");
         let id = p.node(
             (x0 + 2 + 3 * k, ya - 6),
             'V',
-            &["vcap", "a1", "a2", &sel],
+            &["vcap", "va1", "va2", &sel],
             &[&sel],
             move |v| {
                 let var = i32::from(v[1]) | i32::from(v[2]) << 1;
@@ -267,7 +277,7 @@ pub fn build(p: &mut Pnr, img: &Image, xr: i32, yr: i32) -> Ctl {
         p.timed(&sel, End::Node(id), 1);
         vlatch.push(id);
         // The up bits keep the old variant until the decode is over.
-        let tsel = format!("tsel{k}");
+        let tsel = format!("tvs{k}");
         let tid = p.node(
             (x0 + 2 + 3 * k, ya - 3),
             'T',
@@ -279,7 +289,7 @@ pub fn build(p: &mut Pnr, img: &Image, xr: i32, yr: i32) -> Ctl {
         tlatch.push(tid);
     }
     // Fire delay line: stage i delays by 2^(i+1) when its row bit is set.
-    let sel_of = ["a3", "a4", "u5", "u6", "u7", "u8"];
+    let sel_of = ["ra3", "ra4", "u5", "u6", "u7", "u8"];
     let yl = ya - 10;
     let mut a_in = "fs0".to_string();
     let mut s0 = 0;

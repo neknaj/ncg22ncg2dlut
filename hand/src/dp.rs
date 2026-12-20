@@ -259,7 +259,7 @@ pub fn build(p: &mut Pnr, hx: i32, y0: i32) -> Dp {
             vec![if win { !r && (fs || l) } else { l }]
         },
     );
-    p.node((c9 + 5, ar + 4), 'z', &["zn"], &["zl", "Zf"], |v| {
+    p.node((c9 + 5, ar + 4), 'z', &["zn"], &["zl", "Z"], |v| {
         vec![v[0], v[0]]
     });
     let z2 = p.nodes.len() - 1;
@@ -272,7 +272,7 @@ pub fn build(p: &mut Pnr, hx: i32, y0: i32) -> Dp {
         &["cnew"],
         |v| vec![if v[1] { v[0] } else { v[2] }],
     );
-    p.node((c9 + 3, ar + 6), 'c', &["cnew"], &["cl", "Cf"], |v| {
+    p.node((c9 + 3, ar + 6), 'c', &["cnew"], &["cl", "C"], |v| {
         vec![v[0], v[0]]
     });
     let c2 = p.nodes.len() - 1;

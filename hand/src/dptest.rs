@@ -14,7 +14,7 @@ pub const TIMED_IN: [&str; 12] = [
     "winR", "Wp", "Wc", "Wcs", "cap", "fsz", "fwinR", "c63R", "n63R", "tokR", "fs", "srcT",
 ];
 pub const OUTS: [&str; 10] = [
-    "Zf", "Cf", "Nf", "sh0", "sh1", "sh2", "sh3", "sh4", "sh5", "res",
+    "Z", "C", "Nf", "sh0", "sh1", "sh2", "sh3", "sh4", "sh5", "res",
 ];
 
 pub struct Harness {
@@ -323,7 +323,7 @@ impl Harness {
                             shv |= 1 << i;
                         }
                     }
-                    flags_seen = (get("Zf"), get("Cf"), get("Nf"), shv);
+                    flags_seen = (get("Z"), get("C"), get("Nf"), shv);
                 }
             }
             sim.step();
