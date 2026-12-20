@@ -550,5 +550,6 @@ fn timing(tiles: &[Tile], logic: usize, outputs: &[Wire], delays: &[u64]) -> (u6
     (sample, commit, commit + commit_path + 4)
 }
 pub mod fold;
+mod serial;
 pub mod system;
 pub mod trunk;

@@ -292,3 +292,49 @@ fn chain_tiles_delay_by_their_stage_count() {
         }
     }
 }
+
+#[test]
+fn serial_link_carries_settled_signals_over_one_wire() {
+    for bits in [1, 2, 3, 5, 8, 13, 32] {
+        let data: Vec<_> = (0..bits).map(Input).collect();
+        let q: Vec<_> = (0..bits).map(|j| Input(100 + j)).collect();
+        // Leave out one signal to check that its slot is still consumed.
+        let wanted: Vec<_> = q
+            .iter()
+            .enumerate()
+            .map(|(j, &w)| (bits < 3 || j != 1).then_some(w))
+            .collect();
+        let shown: Vec<_> = wanted.iter().flatten().copied().collect();
+        let tiles = [
+            Tile::sender(&data, Gate(0)),
+            Tile::receiver(Gate(0), &wanted),
+        ];
+        let b = trunk::connect(&tiles, 2, &data, &shown, 2).unwrap();
+        let mut curr = vec![0; b.width * b.height];
+        let mut next = curr.clone();
+        let mut seed = 11u32;
+        for round in 0..12 {
+            let pins: Vec<bool> = (0..bits)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    match round {
+                        0 => true,
+                        1 => false,
+                        _ => seed >> 31 != 0,
+                    }
+                })
+                .collect();
+            for _ in 0..b.sample {
+                advance(&b, &pins, &mut curr, &mut next);
+            }
+            let expected: Vec<bool> = (0..bits)
+                .filter(|&j| wanted[j].is_some())
+                .map(|j| pins[j])
+                .collect();
+            for (k, &bit) in expected.iter().enumerate() {
+                let out = curr[(b.height - 1) * b.width + b.south[k]] & 4 != 0;
+                assert_eq!(out, bit, "bits={bits} round={round} signal={k}");
+            }
+        }
+    }
+}
