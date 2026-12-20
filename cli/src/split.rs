@@ -98,6 +98,66 @@ fn boundary(
     control
 }
 
+// Always-enabled latch bits whose state is read by exactly one other
+// such bit form shift registers. Each run becomes (data, state, stages)
+// for one tile of at most `LIMIT` stages; the second result lists the
+// states that these tiles replace.
+fn chains(
+    m: &Machine,
+    net: &ncg22ncg2dlut_core::Netlist,
+    tiles: &[Tile],
+) -> (Vec<(Wire, Wire, usize)>, std::collections::BTreeSet<Wire>) {
+    use std::collections::{BTreeMap, BTreeSet};
+    const LIMIT: usize = 120;
+    let mut uses = BTreeMap::new();
+    for &w in tiles
+        .iter()
+        .flat_map(|t| t.inputs.iter().map(|(_, w)| w))
+        .chain(&net.outputs)
+    {
+        *uses.entry(w).or_insert(0usize) += 1;
+    }
+    // State wire to data wire of every always-enabled bit.
+    let mut data = BTreeMap::new();
+    for s in &m.storage {
+        if matches!(s.kind, Kind::Latch)
+            && let Some((&Wire::Constant(true), bits)) = net.outputs[s.drive.clone()].split_last()
+        {
+            data.extend(s.read.clone().map(Wire::Input).zip(bits.iter().copied()));
+        }
+    }
+    let linked = |q: &Wire| uses.get(q) == Some(&1);
+    let next: BTreeMap<Wire, Wire> = data
+        .iter()
+        .filter(|&(_, d)| data.contains_key(d) && linked(d))
+        .map(|(&q, &d)| (d, q))
+        .collect();
+    let mut out = Vec::new();
+    let mut fused = BTreeSet::new();
+    for (&q, &d) in &data {
+        if data.contains_key(&d) && linked(&d) {
+            continue;
+        }
+        let mut run = vec![q];
+        while let Some(&n) = next.get(run.last().unwrap()) {
+            run.push(n);
+        }
+        if run.len() < 2 {
+            continue;
+        }
+        let parts = run.len().div_ceil(LIMIT);
+        let mut source = d;
+        for k in 0..parts {
+            let end = (k + 1) * run.len() / parts;
+            let state = run[end - 1];
+            out.push((source, state, end - k * run.len() / parts));
+            source = state;
+        }
+        fused.extend(run);
+    }
+    (out, fused)
+}
+
 pub fn run(
     m: &Machine,
     limit: Option<usize>,
@@ -333,12 +393,40 @@ pub fn run(
             }
             tiles.push(Tile::register(&[w], &[old], Wire::Constant(true), clocks));
         }
+        let (chains, fused) = chains(m, &net, &tiles);
+        let stages: usize = chains.iter().map(|c| c.2).sum();
+        if !chains.is_empty() {
+            let summary = format!(
+                "chains tiles={} stages={stages} longest={}",
+                chains.len(),
+                chains.iter().map(|c| c.2).max().unwrap_or(0)
+            );
+            println!("{summary}");
+            meta += &format!("{summary}\n");
+        }
+        for (data, q, stages) in chains {
+            let t = Tile::chain(data, q, stages, clocks);
+            meta += &format!(
+                "chain {stages} {} {} {data:?} {q:?}\n",
+                t.width,
+                t.luts.len() / t.width
+            );
+            tiles.push(t);
+        }
+        if !fused.is_empty() {
+            meta += &format!("fused {fused:?}\n");
+        }
         for s in &m.storage {
             let drive = &net.outputs[s.drive.clone()];
             let q: Vec<_> = s.read.clone().map(Wire::Input).collect();
             match s.kind {
                 Kind::Latch => {
                     let (&enable, data) = drive.split_last().unwrap();
+                    let (data, q): (Vec<_>, Vec<_>) = data
+                        .iter()
+                        .zip(&q)
+                        .filter(|(_, q)| !fused.contains(q))
+                        .unzip();
                     for (bits, outs) in data.chunks(8).zip(q.chunks(8)) {
                         tiles.push(Tile::register(bits, outs, enable, clocks));
                     }

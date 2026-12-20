@@ -89,6 +89,144 @@ impl Tile {
             ticks: 0,
         }
     }
+
+    /// Stages of an always-enabled shift register in one tile, so that
+    /// each state feeds the next without a routed signal. Inputs are the
+    /// data, sample and commit pins in that order.
+    ///
+    /// Up to six stages form one column pair: clocks on the left, latches
+    /// on the right, four rows per stage. Sample enters at the top left
+    /// and commit at the bottom left, running in opposite directions on
+    /// the clock column. Longer chains fold into stacks of five stages
+    /// that alternate downwards and upwards between a sample row and a
+    /// turn row at the top and a turn row and a commit row at the bottom.
+    pub fn chain(data: Wire, q: Wire, stages: usize, clocks: [Wire; 2]) -> Self {
+        assert!(stages > 0);
+        let port = |side, offset| Port { side, offset };
+        // First cell of a latch in flow direction, then its echo.
+        let hold =
+            |from: u8, to: u8| pack(move |v| route(v, if v & W != 0 { from } else { to }, to));
+        let echo = |from: u8| pack(move |v| route(v, from, N | S));
+        // The clock column passes sample down and commit up.
+        let clock = |tap: u8| pack(move |v| route(v, N, S) | route(v, S, N) | route(v, tap, E));
+        let stage = |luts: &mut [u64], width: usize, x: usize, rows: [usize; 4], down: bool| {
+            let (from, to) = if down { (N, S) } else { (S, N) };
+            for (i, y) in rows.into_iter().enumerate() {
+                luts[y * width + x] = if i % 2 == 0 {
+                    hold(from, to)
+                } else {
+                    echo(from)
+                };
+                luts[y * width + x - 1] = clock([N, 0, S, 0][i]);
+            }
+        };
+        if stages <= 6 {
+            let mut luts = vec![0; 8 * stages];
+            for y in 0..4 * stages {
+                luts[2 * y] = clock(0);
+            }
+            for k in 0..stages {
+                stage(
+                    &mut luts,
+                    2,
+                    1,
+                    [4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3],
+                    true,
+                );
+            }
+            return Self {
+                width: 2,
+                luts,
+                inputs: vec![
+                    (port(Side::North, 1), data),
+                    (port(Side::North, 0), clocks[0]),
+                    (port(Side::South, 0), clocks[1]),
+                ],
+                outputs: vec![(port(Side::South, 1), q)],
+                ticks: 0,
+            };
+        }
+        const DEPTH: usize = 5;
+        let stacks = stages.div_ceil(DEPTH);
+        let width = 2 * stacks;
+        let height = 4 * DEPTH + 4;
+        let (turn, last) = (height - 2, height - 1);
+        let mut luts = vec![0; width * height];
+        for j in 0..stacks {
+            let (c, x) = (2 * j, 2 * j + 1);
+            let down = j % 2 == 0;
+            let more = j + 1 < stacks;
+            for y in 2..turn {
+                luts[y * width + c] = clock(0);
+                luts[y * width + x] = pack(|v| if down { route(v, N, S) } else { route(v, S, N) });
+            }
+            for k in 0..DEPTH.min(stages - j * DEPTH) {
+                let y = |i| {
+                    if down {
+                        2 + 4 * k + i
+                    } else {
+                        turn - 1 - 4 * k - i
+                    }
+                };
+                stage(&mut luts, width, x, [y(0), y(1), y(2), y(3)], down);
+            }
+            // Clock rows feed every clock column; the data pin and the
+            // result cross them at the first and last latch column.
+            luts[c] = pack(|v| route(v, if j == 0 { N } else { W }, S | E));
+            luts[last * width + c] = pack(|v| route(v, if j == 0 { S } else { W }, N | E));
+            luts[x] = pack(|v| {
+                (if more { route(v, W, E) } else { 0 })
+                    | if j == 0 { route(v, N, S) } else { 0 }
+                    | if !more && !down { route(v, S, N) } else { 0 }
+            });
+            luts[last * width + x] = pack(|v| {
+                (if more { route(v, W, E) } else { 0 })
+                    | if !more && down { route(v, N, S) } else { 0 }
+            });
+            // Turn rows: stack j hands over to j + 1 at the bottom when it
+            // runs down and at the top when it runs up.
+            let cross = |up: bool| {
+                pack(move |v| route(v, W, E) | if up { route(v, S, N) } else { route(v, N, S) })
+            };
+            luts[width + c] = if j > 0 && down {
+                cross(false)
+            } else {
+                pack(|v| route(v, N, S))
+            };
+            luts[turn * width + c] = if !down {
+                cross(true)
+            } else {
+                pack(|v| route(v, S, N))
+            };
+            luts[width + x] = pack(|v| match (down, more) {
+                (true, _) if j == 0 => route(v, N, S),
+                (true, _) => route(v, W, S),
+                (false, true) => route(v, S, E),
+                (false, false) => route(v, S, N),
+            });
+            luts[turn * width + x] = pack(|v| match (down, more) {
+                (true, true) => route(v, N, E),
+                (true, false) => route(v, N, S),
+                (false, _) => route(v, W, N),
+            });
+        }
+        let end = if stacks % 2 == 1 {
+            Side::South
+        } else {
+            Side::North
+        };
+        Self {
+            width,
+            luts,
+            inputs: vec![
+                (port(Side::North, 1), data),
+                (port(Side::North, 0), clocks[0]),
+                (port(Side::South, 0), clocks[1]),
+            ],
+            outputs: vec![(port(end, width - 1), q)],
+            ticks: 0,
+        }
+    }
 }
 pub struct Board {
     pub north: Vec<usize>,
@@ -380,15 +518,19 @@ fn timing(tiles: &[Tile], logic: usize, outputs: &[Wire], delays: &[u64]) -> (u6
     let (mut settle, mut sample_path, mut commit_path) = (0, 0, 0);
     for (j, t) in tiles.iter().enumerate() {
         let mut at = 0;
+        // A clock crosses at most the width and the height of its tile.
+        let skew = (t.width + t.luts.len() / t.width) as u64;
         for (i, (_, s)) in t.inputs.iter().enumerate() {
             let d = delays[next];
             next += 1;
             if j >= logic && i == 1 {
-                sample_path = sample_path.max(d + t.width as u64);
+                sample_path = sample_path.max(d + skew);
                 continue;
             }
             if j >= logic && i == 2 {
-                commit_path = commit_path.max(d + t.width as u64);
+                // The committed state may then run the height again
+                // to reach the next stage or the pin.
+                commit_path = commit_path.max(d + skew + (t.luts.len() / t.width) as u64);
                 continue;
             }
             at = at.max(ready.get(s).copied().unwrap_or(0) + d);

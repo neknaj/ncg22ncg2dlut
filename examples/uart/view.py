@@ -39,6 +39,9 @@ for i,r,t in re.findall(r'^nor (\d+) (\S+) (\S+)',text,re.M):
 for q,r,t in re.findall(r'^timed (\S+) (\S+) (\S+)',text,re.M):
     tile('T'+str(ints(q)[0]),1,4,[r,t],[q],1)
 outputs = ast.literal_eval(re.sub(r'(\w+\(\w+\))',r'"\1"',line('outputs')))
+for k,(n,a,b,d,q) in enumerate(re.findall(r'^chain (\d+) (\d+) (\d+) (\S+) (\S+)',text,re.M)):
+    tile(f'S{k}x{n}',int(a),int(b),pins(d),pins(q),0)
+fused = set(pins(line('fused'))) if '\nfused ' in text else set()
 mem = []
 for row in re.findall(r'^storage .*',text,re.M):
     i,*_,lo,hi,start,end = ints(row)
@@ -46,9 +49,10 @@ for row in re.findall(r'^storage .*',text,re.M):
     if 'Ram' in row:
         mem.append((i,data,[f'Input({j})' for j in range(lo,hi)]))
         continue
-    for j in range(0,hi-lo,8):
-        q = [f'Input({n})' for n in range(lo+j,min(hi,lo+j+8))]
-        tile(f'R{i}.{j//8}',len(q)+1,4,data[j:j+len(q)]+data[-1:],q,0)
+    kept = [(d,f'Input({n})') for d,n in zip(data,range(lo,hi)) if f'Input({n})' not in fused]
+    for j in range(0,len(kept),8):
+        part = kept[j:j+8]
+        tile(f'R{i}.{j//8}',len(part)+1,4,[d for d,_ in part]+data[-1:],[q for _,q in part],0)
 assert next(origins,None) is None
 names = ['Register file','Program RAM','Tail RAM','Mailbox','Stack RAM']
 rings = 'memory circulating' in text

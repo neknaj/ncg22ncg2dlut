@@ -260,3 +260,35 @@ fn south_pins_do_not_split_wide_children() {
     assert!(pins.iter().any(|p| (x..x + 24).contains(p)));
     assert!(b.width < *pins.last().unwrap() + 24);
 }
+
+#[test]
+fn chain_tiles_delay_by_their_stage_count() {
+    let clocks = [Input(2), Input(3)];
+    for stages in 1..40 {
+        let tiles = [Tile::chain(Input(0), Input(1), stages, clocks)];
+        let inputs = [Input(0), clocks[0], clocks[1]];
+        let b = trunk::connect(&tiles, 0, &inputs, &[Input(1)], 1).unwrap();
+        let mut curr = vec![0; b.width * b.height];
+        let mut next = curr.clone();
+        let mut history = vec![false; stages];
+        let mut seed = 7u32;
+        for _ in 0..3 * stages + 8 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let x = seed >> 31 != 0;
+            for t in 0..b.period {
+                if t == b.sample {
+                    let out = curr[(b.height - 1) * b.width + b.south[0]] & 4 != 0;
+                    assert_eq!(out, history[0], "stages={stages}");
+                }
+                let pins = [
+                    x,
+                    (b.sample..b.sample + 2).contains(&t),
+                    (b.commit..b.commit + 2).contains(&t),
+                ];
+                advance(&b, &pins, &mut curr, &mut next);
+            }
+            history.remove(0);
+            history.push(x);
+        }
+    }
+}
