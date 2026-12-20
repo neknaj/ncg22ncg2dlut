@@ -355,7 +355,16 @@ pub fn assemble(src: &Source) -> Program {
             .find(|&b| rom[b..b + size].iter().all(Option::is_none))
             .expect("micro ROM full")
     };
-    // Tables first, at aligned blocks.
+    // The entry sits at slot 0, where the hardware starts.
+    place(
+        0,
+        Some("fetch"),
+        &mut rom,
+        &mut addr_of,
+        &mut trampolines,
+        &mut halts_needed,
+    );
+    // Tables next, at aligned blocks.
     let mut table_base: HashMap<String, u16> = HashMap::new();
     for (name, (entries, size)) in &src.tables {
         let base = next_free_block(&rom, *size);

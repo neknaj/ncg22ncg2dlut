@@ -5,46 +5,61 @@
 //! the datapath directly.
 //! * xs (0, 7): one-hot X register select, bit `Reg as usize`.
 //! * ys (7, 7): one-hot Y register select.
-//! * ysrc (14, 5): other Y source: 0 none, 8 boot ROM word SH[3:0], 9 UART
-//!   status, 10 UART data, 11 not-carry at bit 0, 12 carry at bit 63, 13 RAM
-//!   response, 16..=31 constant table entry ysrc - 16.
-//! * left (19, 1): left shift (X gated in the ALU frame).
-//! * sra (20, 1): right shifts fill with the sign.
-//! * use_sh (21, 1): the rotate amount is d = K | (use_sh ? SH : 0).
-//! * k (22, 6).
-//! * sel (28, 1): result is x ^ y ^ c, else the majority.
-//! * prop (29, 1): carry propagates (c = majority of the bit before), else c
+//! * Y sources (one-hot, 14..25): tab_c (14) constant table entry ki, tab_r
+//!   (15) boot ROM word SH[3:0], ki (16, 4), uart_status (20), uart_data (21),
+//!   not-carry at bit 0 (22), carry at bit 63 (23), RAM response (24).
+//! * left (25, 1): left shift (X gated in the ALU frame).
+//! * sra (26, 1): right shifts fill with the sign.
+//! * use_sh (27, 1): the rotate amount is d = K | (use_sh ? SH : 0).
+//! * k (28, 6).
+//! * sel (34, 1): result is x ^ y ^ c, else the majority.
+//! * prop (35, 1): carry propagates (c = majority of the bit before), else c
 //!   is cin at every bit.
-//! * cin (30, 1), yinv (31, 1).
-//! * flags (32, 1).
-//! * dest (33, 4): 0 none, 1..=7 register, 8 SH.
-//! * side (37, 3): 0 none, 1 read memory, 2 write memory, 3 read register,
+//! * cin (36, 1), yinv (37, 1).
+//! * flags (38, 1).
+//! * dest (39, 4): 0 none, 1..=7 register, 8 SH.
+//! * side (43, 3): 0 none, 1 read memory, 2 write memory, 3 read register,
 //!   4 write register, 5 UART acknowledge, 6 commit, 7 halt.
-//! * next type (40, 3): 0 goto, 1 opcode dispatch, 2 funct3 dispatch,
-//!   4 branch on Z, 5 on RAM response, 6 on C, 7 on C xor N.
-//! * next (43, 9): target address, or the aligned table or pair base.
+//!
+//! The bits above DOWN_BITS go up to the sequencer:
+//! * next (46, 9): target address, or the aligned table or pair base, ORed
+//!   with the opcode index (dispatch_op, 55), funct3 (dispatch_f3, 56) or the
+//!   condition in bit 0: Z (57), RAM response (58), C (59), C xor N (60).
 
 use crate::micro::{Amt, Cond, Dest, Event, Next, Op, Port, Program, Ram, Reg, Shift, Y, shift};
 
-pub const BITS: u32 = 52;
+pub const BITS: u32 = 61;
+pub const DOWN_BITS: u32 = 46;
 pub const SLOTS: usize = 336;
 
 pub const XS: u32 = 0;
 pub const YS: u32 = 7;
-pub const YSRC: u32 = 14;
-pub const LEFT: u32 = 19;
-pub const SRA: u32 = 20;
-pub const USE_SH: u32 = 21;
-pub const K: u32 = 22;
-pub const SEL: u32 = 28;
-pub const PROP: u32 = 29;
-pub const CIN: u32 = 30;
-pub const YINV: u32 = 31;
-pub const FLAGS: u32 = 32;
-pub const DEST: u32 = 33;
-pub const SIDE: u32 = 37;
-pub const NTYPE: u32 = 40;
-pub const NEXT: u32 = 43;
+pub const TAB_C: u32 = 14;
+pub const TAB_R: u32 = 15;
+pub const KI: u32 = 16;
+pub const USTAT: u32 = 20;
+pub const UDATA: u32 = 21;
+pub const NC0: u32 = 22;
+pub const C63: u32 = 23;
+pub const RDATA: u32 = 24;
+pub const LEFT: u32 = 25;
+pub const SRA: u32 = 26;
+pub const USE_SH: u32 = 27;
+pub const K: u32 = 28;
+pub const SEL: u32 = 34;
+pub const PROP: u32 = 35;
+pub const CIN: u32 = 36;
+pub const YINV: u32 = 37;
+pub const FLAGS: u32 = 38;
+pub const DEST: u32 = 39;
+pub const SIDE: u32 = 43;
+pub const NEXT: u32 = 46;
+pub const DOP: u32 = 55;
+pub const DF3: u32 = 56;
+pub const BZ: u32 = 57;
+pub const BRV: u32 = 58;
+pub const BC: u32 = 59;
+pub const BLT: u32 = 60;
 
 pub fn field(w: u64, at: u32, width: u32) -> u64 {
     (w >> at) & ((1 << width) - 1)
@@ -84,24 +99,24 @@ pub fn encode(prog: &Program) -> Image {
                 0
             },
         );
-        let y = match op.y {
-            Y::Zero | Y::Reg(_) => 0,
-            Y::Rom => 8,
-            Y::UartStatus => 9,
-            Y::UartData => 10,
-            Y::NotCarry0 => 11,
-            Y::Carry63 => 12,
-            Y::Rdata => 13,
+        match op.y {
+            Y::Zero | Y::Reg(_) => {}
+            Y::Rom => put(TAB_R, 1, 1),
+            Y::UartStatus => put(USTAT, 1, 1),
+            Y::UartData => put(UDATA, 1, 1),
+            Y::NotCarry0 => put(NC0, 1, 1),
+            Y::Carry63 => put(C63, 1, 1),
+            Y::Rdata => put(RDATA, 1, 1),
             Y::Const(c) => {
                 let i = consts.iter().position(|&k| k == c).unwrap_or_else(|| {
                     consts.push(c);
                     consts.len() - 1
                 });
                 assert!(i < 16, "more than 16 constants");
-                16 + i as u64
+                put(TAB_C, 1, 1);
+                put(KI, 4, i as u64);
             }
-        };
-        put(YSRC, 5, y);
+        }
         let (mode, k) = match (op.shift, op.amt) {
             (Shift::Rot, Amt::K(0)) => (0, 0),
             (Shift::Rot, a) => panic!("rotate by {a:?} at {slot}"),
@@ -168,21 +183,23 @@ pub fn encode(prog: &Program) -> Image {
             );
         }
         let (ntype, next) = match p.next {
-            Next::Goto(a) => (0, a),
-            Next::DispatchOp(b) => (1, b),
-            Next::DispatchF3(b) => (2, b),
+            Next::Goto(a) => (None, a),
+            Next::DispatchOp(b) => (Some(DOP), b),
+            Next::DispatchF3(b) => (Some(DF3), b),
             Next::Branch(c, b) => (
-                match c {
-                    Cond::Z => 4,
-                    Cond::Rvalid => 5,
-                    Cond::C => 6,
-                    Cond::Lt => 7,
-                },
+                Some(match c {
+                    Cond::Z => BZ,
+                    Cond::Rvalid => BRV,
+                    Cond::C => BC,
+                    Cond::Lt => BLT,
+                }),
                 b,
             ),
         };
         assert!((next as usize) < SLOTS);
-        put(NTYPE, 3, ntype);
+        if let Some(t) = ntype {
+            put(t, 1, 1);
+        }
         put(NEXT, 9, u64::from(next));
         words[slot] = w;
     }
@@ -275,19 +292,34 @@ impl<'i> Machine<'i> {
         };
         let x = sel_regs(self, field(w, XS, 7));
         let xs = shift(x, mode, d);
-        let yc = field(w, YSRC, 5);
-        let y = sel_regs(self, field(w, YS, 7))
-            | match yc {
-                8 => self.rom[(self.sh & 15) as usize],
-                9 => uart.status(),
-                10 => uart.data(),
-                11 => u64::from(!self.c),
-                12 => u64::from(self.c) << 63,
-                13 => response.unwrap_or(0),
-                16..=31 => self.img.consts.get(yc as usize - 16).copied().unwrap_or(0),
-                _ => 0,
-            };
         let bit = |f: u32| field(w, f, 1) == 1;
+        let mut y = sel_regs(self, field(w, YS, 7));
+        if bit(TAB_R) {
+            y |= self.rom[(self.sh & 15) as usize];
+        }
+        if bit(TAB_C) {
+            y |= self
+                .img
+                .consts
+                .get(field(w, KI, 4) as usize)
+                .copied()
+                .unwrap_or(0);
+        }
+        if bit(USTAT) {
+            y |= uart.status();
+        }
+        if bit(UDATA) {
+            y |= uart.data();
+        }
+        if bit(NC0) {
+            y |= u64::from(!self.c);
+        }
+        if bit(C63) {
+            y |= u64::from(self.c) << 63;
+        }
+        if bit(RDATA) {
+            y |= response.unwrap_or(0);
+        }
         let yv = if bit(YINV) { !y } else { y };
         // Bit-serial ALU exactly as the cells compute it.
         let (sel, prop, cin) = (bit(SEL), bit(PROP), bit(CIN));
@@ -345,20 +377,18 @@ impl<'i> Machine<'i> {
             _ => {}
         }
         let base = field(w, NEXT, 9) as u16;
-        let cond = |m: &Self, t: u64| match t {
-            4 => m.z,
-            5 => m.rv,
-            6 => m.c,
-            _ => m.c ^ m.n,
-        };
-        self.upc = base
-            | match field(w, NTYPE, 3) {
-                0 => 0,
-                1 => self.op_index() as u16,
-                2 => self.f3 as u16,
-                t @ 4..=7 => u16::from(cond(self, t)),
-                t => panic!("bad next type {t}"),
-            };
+        let mut idx = 0;
+        if bit(DOP) {
+            idx |= self.op_index() as u16;
+        }
+        if bit(DF3) {
+            idx |= self.f3 as u16;
+        }
+        let cond = (bit(BZ) && self.z)
+            || (bit(BRV) && self.rv)
+            || (bit(BC) && self.c)
+            || (bit(BLT) && (self.c ^ self.n));
+        self.upc = base | idx | u16::from(cond);
         event
     }
 }
