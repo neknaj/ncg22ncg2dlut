@@ -481,7 +481,11 @@ pub fn run(
             .and_then(|v| v.parse().ok())
             .filter(|_| !paired)
             .and_then(|gap| {
-                let candidate = board::assemble(&tiles, logic, &input, &output, gap, 8);
+                let rounds = std::env::var("NCG_BOARD_ROUNDS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(8);
+                let candidate = board::assemble(&tiles, logic, &input, &output, gap, rounds);
                 eprintln!(
                     "local routing gap={gap} result={:?}",
                     candidate.as_ref().map(|b| (b.width, b.height))

@@ -237,6 +237,7 @@ pub fn connect_pinned(
     )
 }
 
+const WIDE: usize = 96;
 type Planner<'a> = dyn Fn(&[Vec<usize>]) -> Option<Vec<usize>> + 'a;
 pub(super) fn connect_planned(
     tiles: &[Tile],
@@ -283,7 +284,8 @@ pub(super) fn connect_planned(
         } else {
             &[0]
         };
-        let mut best = (usize::MAX, cols, Vec::new(), 0);
+        let free = floor == 0 && reads.is_empty();
+        let mut found: BTreeMap<(usize, usize), (usize, Vec<usize>)> = BTreeMap::new();
         let alt = clusters(tiles);
         for order in [&order, &alt] {
             for c in if logic > 0 {
@@ -338,43 +340,69 @@ pub(super) fn connect_planned(
                         output,
                         c,
                         &fill(tiles, &ids, pack, false),
-                        true,
+                        (false, true),
                         (south, reads),
-                    ) && w.max(floor) * h < best.0
+                    ) && found.get(&(c, pack)).is_none_or(|v| w.max(floor) * h < v.0)
                     {
-                        best = (w.max(floor) * h, c, ids, pack);
+                        found.insert((c, pack), (w.max(floor) * h, ids));
                     }
                 }
             }
         }
-        let mut slots = fill(tiles, &best.2, best.3, false);
-        if best.3 > 0 {
-            // Registers placed beside the logic they serve waste the rest
-            // of a tall row but shorten most signals.
-            let mut trial = fill(tiles, &order, best.3, true);
-            refine(tiles, input, output, best.1, &mut trial, best.3);
-            if let Some((w, h, _)) = layout(
-                tiles,
-                logic,
-                input,
-                output,
-                best.1,
-                &trial,
-                true,
-                (south, reads),
-            ) && w * h < best.0
-            {
-                slots = trial;
+        // The unbalanced estimate ranks grid shapes cheaply; its best
+        // remains as a fallback for the exchange placement below.
+        let mut ranked: Vec<_> = found
+            .into_iter()
+            .map(|((c, pack), (area, ids))| (area, c, pack, ids))
+            .collect();
+        ranked.sort_unstable();
+        ranked.truncate(1);
+        if free {
+            // Balanced trunks favour wide slots in a grid about twice as
+            // tall as wide, which the unbalanced estimate does not rank.
+            let slots = fill(tiles, &order, WIDE, true).len();
+            ranked.push((
+                0,
+                (2 * slots).isqrt().div_ceil(2).max(2),
+                WIDE,
+                order.clone(),
+            ));
+        }
+        let mut best: Option<(usize, usize, Vec<Vec<usize>>)> = None;
+        for (rank, c, pack, ids) in ranked {
+            let mut trials = vec![fill(tiles, &ids, pack, false)];
+            if rank == 0 {
+                // Registers placed beside the logic they serve waste the
+                // rest of a tall row but shorten most signals.
+                let mut trial = fill(tiles, &order, pack, true);
+                refine(tiles, input, output, c, &mut trial, pack);
+                trials.push(trial);
+            }
+            for slots in trials {
+                if let Some((w, h, _)) = layout(
+                    tiles,
+                    logic,
+                    input,
+                    output,
+                    c,
+                    &slots,
+                    (free, true),
+                    (south, reads),
+                ) && best.as_ref().is_none_or(|b| w.max(floor) * h < b.0)
+                {
+                    best = Some((w.max(floor) * h, c, slots));
+                }
             }
         }
+        let (_, c, slots) = best?;
         return layout(
             tiles,
             logic,
             input,
             output,
-            best.1,
+            c,
             &slots,
-            false,
+            (free, false),
             (south, reads),
         )?
         .2;
@@ -386,7 +414,7 @@ pub(super) fn connect_planned(
         output,
         cols,
         &fill(tiles, &order, 0, false),
-        false,
+        (false, false),
         (south, reads),
     )?
     .2
@@ -482,8 +510,11 @@ fn refine(
             used[k] += span(&tiles[i]);
         }
     }
+    let scratch = core::cell::RefCell::new(Vec::<(usize, usize)>::new());
     let cost = |n: usize, at: &[usize]| {
         let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0, usize::MAX, 0);
+        let mut pts = scratch.borrow_mut();
+        pts.clear();
         for &(i, c, r) in &nets[n] {
             let (x, y) = if i == none {
                 (c, r)
@@ -495,8 +526,27 @@ fn refine(
             x1 = x1.max(x);
             y0 = y0.min(y);
             y1 = y1.max(y);
+            pts.push((y, x));
         }
-        (3 * (x1 - x0) + 2 * (y1 - y0)) as i64
+        if y0 == y1 {
+            return (x1 - x0) as i64;
+        }
+        // One trunk at the middle column; every channel reaches it.
+        pts.sort_unstable();
+        let g = (x0 + x1) / 2;
+        let mut total = 0;
+        let mut k = 0;
+        while k < pts.len() {
+            let y = pts[k].0;
+            let (mut a, mut b) = (g, g);
+            while k < pts.len() && pts[k].0 == y {
+                a = a.min(pts[k].1);
+                b = b.max(pts[k].1);
+                k += 1;
+            }
+            total += b - a;
+        }
+        (total + y1 - y0) as i64
     };
     let mut seed = 0x9E3779B97F4A7C15u64;
     let mut random = |n: usize| {
@@ -576,6 +626,102 @@ fn refine(
         }
     }
 }
+// Choose the gap of each trunk so that horizontal wires spread over the
+// channels and vertical wires over the gaps. Occupancy is counted per
+// column and direction; the squared load favours level profiles, since
+// each channel is as tall as its busiest column.
+type Reach = (Vec<(usize, usize, usize)>, usize, usize);
+fn balance(
+    signals: &[Signal],
+    spans: &[(usize, usize, usize, usize, usize)],
+    cols: usize,
+    channels: usize,
+    col: &dyn Fn(Pin) -> usize,
+) -> Vec<usize> {
+    let mut prefer = vec![0; signals.len()];
+    // [west, east] per channel and column, [up, down] per gap and channel.
+    let mut level = vec![[0i32; 2]; channels * cols];
+    let mut rail = vec![[0i32; 2]; (cols + 1) * channels];
+    // Channel, first and last pin column of each signal; then the source.
+    let shape: Vec<Reach> = signals
+        .iter()
+        .map(|s| {
+            let (root, home) = (s.src.row, col(s.src));
+            let mut reach = BTreeMap::new();
+            reach.insert(root, (home, home));
+            for &p in &s.loads {
+                let c = col(p);
+                let r = reach.entry(p.row).or_insert((c, c));
+                *r = (r.0.min(c), r.1.max(c));
+            }
+            (
+                reach.into_iter().map(|(r, (a, b))| (r, a, b)).collect(),
+                root,
+                home,
+            )
+        })
+        .collect();
+    // Visit the cells a trunk at gap `g` would occupy.
+    let walk = |i: usize, g: usize, f: &mut dyn FnMut(bool, usize, usize)| {
+        let (reach, root, home) = &shape[i];
+        let (first, end) = (reach[0].0, reach[reach.len() - 1].0);
+        for &(row, a, b) in reach {
+            // The source reaches its own loads and the trunk; other
+            // channels start from the trunk.
+            let (lo, hi) = if first == end {
+                (a, b + 1)
+            } else {
+                (a.min(g), (b + 1).max(g))
+            };
+            let from = if row == *root { *home } else { g };
+            for c in lo..from.min(cols) {
+                f(false, row * cols + c, 0);
+            }
+            for c in from..hi.min(cols) {
+                f(false, row * cols + c, 1);
+            }
+        }
+        for row in first..*root {
+            f(true, g * channels + row, 0);
+        }
+        for row in *root..end {
+            f(true, g * channels + row, 1);
+        }
+    };
+    for (i, s) in signals.iter().enumerate() {
+        if s.lanes.len() == 1 {
+            walk(i, 0, &mut |_, k, d| level[k][d] += 1);
+        }
+    }
+    for &(_, _, i, lo, hi) in spans {
+        prefer[i] = (lo + hi) / 2;
+        walk(i, prefer[i], &mut |v, k, d| {
+            if v { rail[k][d] += 1 } else { level[k][d] += 1 }
+        });
+    }
+    for _ in 0..4 {
+        for &(_, _, i, lo, hi) in spans {
+            walk(i, prefer[i], &mut |v, k, d| {
+                if v { rail[k][d] -= 1 } else { level[k][d] -= 1 }
+            });
+            let mut best = (i64::MAX, prefer[i]);
+            for g in lo.saturating_sub(1)..=(hi + 1).min(cols) {
+                let mut cost = 0i64;
+                walk(i, g, &mut |v, k, d| {
+                    cost += 2 * i64::from(if v { rail[k][d] } else { level[k][d] }) + 1;
+                });
+                if cost < best.0 {
+                    best = (cost, g);
+                }
+            }
+            prefer[i] = best.1;
+            walk(i, prefer[i], &mut |v, k, d| {
+                if v { rail[k][d] += 1 } else { level[k][d] += 1 }
+            });
+        }
+    }
+    prefer
+}
 fn layout(
     tiles: &[Tile],
     logic: usize,
@@ -583,7 +729,7 @@ fn layout(
     output: &[Wire],
     cols: usize,
     slots: &[Vec<usize>],
-    estimate: bool,
+    (balanced, estimate): (bool, bool),
     (plan, reads): (&Planner<'_>, &[(Wire, usize)]),
 ) -> Option<(usize, usize, Option<Board>)> {
     let mut column = vec![0; tiles.len() + 1];
@@ -746,10 +892,18 @@ fn layout(
         }
     }
     spans.sort_unstable();
+    let prefer = if balanced {
+        balance(&signals, &spans, cols, last + 1, &col)
+    } else {
+        spans.iter().fold(vec![0; signals.len()], |mut v, s| {
+            v[s.2] = (s.3 + s.4) / 2;
+            v
+        })
+    };
     let mut tracks: Vec<Vec<[usize; 2]>> = vec![vec![]; cols + 1];
     for (start, end, i, lo, hi) in spans {
         let root = signals[i].src.row;
-        let middle = (lo + hi) / 2;
+        let middle = prefer[i];
         let mut chosen = None;
         for d in 0..=cols {
             for c in [middle.wrapping_sub(d), middle + d] {
@@ -764,7 +918,7 @@ fn layout(
                     break;
                 }
             }
-            if chosen.is_some() || d > hi - lo + 2 {
+            if chosen.is_some() || d > (hi - lo + 2).min(if balanced { 1 } else { cols }) {
                 break;
             }
         }
