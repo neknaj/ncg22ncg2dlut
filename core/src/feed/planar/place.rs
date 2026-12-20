@@ -9,7 +9,235 @@ pub(super) struct Shape {
     pub pos: Vec<(usize, usize)>,
     pub boxes: Vec<[usize; 5]>,
 }
+/// Seed a common vertical datapath from ordered output pins. Propagate the
+/// nearest output lane backwards; reserve its row across call boundaries.
+pub(super) fn datapath(
+    n: usize,
+    gates: &[Cone],
+    ids: &[usize],
+    outputs: &[super::super::Signal],
+    slots: usize,
+) -> Option<Shape> {
+    let h = outputs.len();
+    if !(2..=512).contains(&h) {
+        return None;
+    }
+    let mut tags = vec![(usize::MAX, 0usize); n + gates.len()];
+    for (lane, &(signal, _)) in outputs.iter().enumerate() {
+        if let Some(i) = signal {
+            tags[i] = (0, lane);
+        }
+    }
+    let mut targets = vec![(usize::MAX, 0); slots];
+    for (j, g) in gates.iter().enumerate().rev() {
+        let (depth, lane) = tags[n + j];
+        if depth == usize::MAX {
+            continue;
+        }
+        let dest = &mut targets[ids[j]];
+        if depth < dest.0 {
+            *dest = (depth, lane);
+        }
+        for &(i, _) in &g.terms {
+            if depth + 1 < tags[i].0 {
+                tags[i] = (depth + 1, lane);
+            }
+        }
+    }
+    // Spill into nearby lanes only if the destination row is full.
+    let limit = slots.div_ceil(h) * 2;
+    let mut rows = vec![Vec::new(); h];
+    let mut order: Vec<_> = (0..slots).collect();
+    order.sort_unstable_by_key(|&i| (targets[i].0, i));
+    for i in order {
+        let target = targets[i].1;
+        let y = (0..h)
+            .filter(|&y| rows[y].len() < limit)
+            .min_by_key(|&y| (y.abs_diff(target), rows[y].len()))?;
+        rows[y].push(i);
+    }
+    let mut taps = vec![Vec::new(); n + gates.len()];
+    for (j, g) in gates.iter().enumerate() {
+        for &(i, _) in &g.terms {
+            taps[i].push(ids[j]);
+        }
+    }
+    // Allocate one horizontal track for the first tap in each lane.
+    let mut lane = vec![0; slots];
+    for (y, row) in rows.iter_mut().enumerate() {
+        row.sort_unstable();
+        for &i in row.iter() {
+            lane[i] = y;
+        }
+    }
+    let mut groups = Vec::new();
+    let mut claimed = vec![false; slots];
+    let mut signals: Vec<_> = (0..taps.len()).collect();
+    signals.sort_unstable_by_key(|&i| core::cmp::Reverse(taps[i].len()));
+    for i in signals {
+        let mut used = vec![false; h];
+        let mut group = Vec::new();
+        for &k in &taps[i] {
+            if !claimed[k] && !used[lane[k]] {
+                used[lane[k]] = true;
+                group.push(k);
+            }
+        }
+        if group.len() >= h.div_ceil(4).max(4) {
+            group.sort_unstable();
+            for &k in &group {
+                claimed[k] = true;
+            }
+            groups.push(group);
+        }
+    }
+    groups.sort_unstable_by_key(|g| g[g.len() / 2]);
+    let w = rows.iter().map(Vec::len).max()?.max(groups.len());
+    let mut shape = Shape {
+        w,
+        h,
+        pos: vec![(0, 0); slots],
+        ..Shape::default()
+    };
+    let mut busy = vec![false; w * h];
+    for (j, g) in groups.iter().enumerate() {
+        let x = (2 * j + 1) * w / (2 * groups.len());
+        for &i in g {
+            shape.pos[i] = (x, lane[i]);
+            busy[lane[i] * w + x] = true;
+        }
+    }
+    for (y, row) in rows.iter().enumerate() {
+        for (j, &i) in row.iter().enumerate() {
+            if claimed[i] {
+                continue;
+            }
+            let target = (2 * j + 1) * w / (2 * row.len());
+            let x = (0..w)
+                .filter(|&x| !busy[y * w + x])
+                .min_by_key(|&x| x.abs_diff(target))?;
+            busy[y * w + x] = true;
+            shape.pos[i] = (x, y);
+        }
+        if !row.is_empty() {
+            shape.boxes.push([0, y, w, 1, 1]);
+        }
+    }
+    shape.boxes.push([0, 0, w, h, 0]);
+    shape.transpose();
+    Some(shape)
+}
+
+/// Keep data lanes intact while relocating narrow shared control cones.
+pub(super) fn cluster_control(
+    shape: &mut Shape,
+    n: usize,
+    gates: &[Cone],
+    ids: &[usize],
+    slots: &[Cone],
+    origin: &[usize],
+    ranges: &[(usize, usize)],
+) {
+    // One extra entry distinguishes a wider cone without keeping every pin.
+    const MAX_SUPPORT: usize = 32;
+    let mut fan = vec![0usize; n + gates.len()];
+    let mut support = vec![Vec::new(); gates.len()];
+    for (j, g) in gates.iter().enumerate() {
+        let mut pins = Vec::new();
+        for &(i, _) in &g.terms {
+            fan[i] += 1;
+            if i < n {
+                pins.push(i);
+            } else {
+                pins.extend_from_slice(&support[i - n]);
+            }
+        }
+        pins.sort_unstable();
+        pins.dedup();
+        pins.truncate(MAX_SUPPORT + 1);
+        support[j] = pins;
+    }
+    let mut select = vec![false; slots.len()];
+    for (j, g) in gates.iter().enumerate().rev() {
+        if support[j].len() <= MAX_SUPPORT
+            && (fan[n + j] >= shape.w.div_ceil(4).max(4) || select[ids[j]])
+        {
+            select[ids[j]] = true;
+            for &(i, _) in &g.terms {
+                if i >= n {
+                    select[ids[i - n]] = true;
+                }
+            }
+        }
+    }
+    let indices: Vec<_> = (0..slots.len()).filter(|&i| select[i]).collect();
+    if indices.len() < 2 || indices.len() == slots.len() {
+        return;
+    }
+    let subset: Vec<_> = indices.iter().map(|&i| slots[i].clone()).collect();
+    let Some(block) = place(&subset, origin, ranges) else {
+        return;
+    };
+    let mut free = vec![true; shape.w * shape.h];
+    for (i, &(x, y)) in shape.pos.iter().enumerate() {
+        if !select[i] {
+            free[y * shape.w + x] = false;
+        }
+    }
+
+    // Start near the input edge, a quarter of the way across the bus.
+    // Prefer a small transverse displacement to preserve the lane order.
+    for (&i, &(x, y)) in indices.iter().zip(&block.pos) {
+        let best = (0..free.len())
+            .filter(|&p| free[p])
+            .min_by_key(|&p| {
+                let (u, v) = (p % shape.w, p / shape.w);
+                2 * u.abs_diff(x + shape.w / 4) + v.abs_diff(y)
+            })
+            .unwrap();
+        free[best] = false;
+        shape.pos[i] = (best % shape.w, best / shape.w);
+    }
+    shape.boxes.clear();
+    for x in 0..shape.w {
+        if shape.pos.iter().any(|p| p.0 == x) {
+            shape.boxes.push([x, 0, 1, shape.h, 1]);
+        }
+    }
+    shape.boxes.push([0, 0, shape.w, shape.h, 0]);
+}
+
 impl Shape {
+    // Successive staggered cuts may leave overlapping bounding boxes.
+    // Rebuild separable lane boundaries from their actual logic positions.
+    pub(super) fn refit_lanes(
+        &self,
+        regions: &mut [[usize; 5]],
+        positions: &[usize],
+        w: usize,
+        h: usize,
+    ) {
+        let mut spans = vec![(w, 0); self.w];
+        for (&(lane, _), &p) in self.pos.iter().zip(positions) {
+            let (a, b) = &mut spans[lane];
+            *a = (*a).min(p % w);
+            *b = (*b).max(p % w + 1);
+        }
+        let mut active = spans.into_iter().filter(|&(a, b)| a < b).peekable();
+        let mut start = 0;
+        let mut bounds = Vec::new();
+        while let Some((_, end)) = active.next() {
+            let split = match active.peek() {
+                Some(&(next, _)) if next < end => return,
+                Some(&(next, _)) => (next + end) / 2,
+                None => w,
+            };
+            bounds.push([start, 0, split - start, h, 1]);
+            start = split;
+        }
+        regions[..bounds.len()].copy_from_slice(&bounds);
+    }
+
     fn transpose(&mut self) {
         core::mem::swap(&mut self.w, &mut self.h);
         for p in &mut self.pos {
@@ -453,6 +681,22 @@ mod pull_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lane_envelopes_split_only_between_separable_columns() {
+        let shape = Shape {
+            w: 3,
+            h: 2,
+            pos: vec![(0, 0), (0, 1), (2, 0)],
+            boxes: vec![],
+        };
+        let mut r = [[0, 0, 7, 2, 1], [3, 0, 7, 2, 1], [0, 0, 10, 2, 0]];
+        let before = r;
+        shape.refit_lanes(&mut r, &[1, 16, 5], 10, 2);
+        assert_eq!(r, before);
+        shape.refit_lanes(&mut r, &[1, 12, 7], 10, 2);
+        assert_eq!(r, [[0, 0, 5, 2, 1], [5, 0, 5, 2, 1], [0, 0, 10, 2, 0]]);
+    }
+
     #[test]
     fn sibling_pitch_tracks_external_demand() {
         let boxes = [[0, 0, 2, 2, 1], [2, 0, 2, 2, 1], [0, 0, 4, 2, 0]];

@@ -192,6 +192,35 @@ impl BankedMemory {
     }
 }
 
+/// One lane of a parallel RAM. The north-facing tap occupies column 1
+/// of row 0. Each address has two adjacent phases for a two-tick strobe.
+pub(crate) fn lane(words: usize) -> Vec<u64> {
+    let rows = (words + 2).div_ceil(5);
+    let mut edges = vec![0u8; 24 * (rows + 1)];
+    let mut remaining = words;
+    let mut edge = |a: usize, b: usize| {
+        if remaining > 0 {
+            edges[a] |= direction(a, b);
+            edges[b] |= direction(b, a);
+            remaining -= 1;
+        }
+    };
+    edge(1, 25);
+    for y in 1..=rows {
+        let j = y * 24;
+        for i in 0..2 {
+            edge(j + i, j + i + 1);
+        }
+        if y < rows {
+            for i in 0..3 {
+                edge(j + i, j + i + 24);
+            }
+        }
+    }
+    assert_eq!(remaining, 0);
+    cycle(&mut edges, 1, 2 * words)
+}
+
 fn cycle(edges: &mut [u8], start: usize, period: usize) -> Vec<u64> {
     // Hierholzer's algorithm. Convert consecutive edges directly to LUT
     // routes while popping the stack. The start vertex has degree one.
@@ -230,12 +259,24 @@ fn cycle(edges: &mut [u8], start: usize, period: usize) -> Vec<u64> {
 // The cycle generator uses a 24-cell pitch. Drop eight horizontal pairs
 // on the first storage row, including the tap and its control path.
 fn small_bank(id: Option<u8>) -> Vec<u64> {
+    bank_grid(id, false)
+}
+fn bank_grid(id: Option<u8>, shared: bool) -> Vec<u64> {
     let mut edges = [0u8; 24 * 14];
     let start = if id.is_some() { 48 } else { 0 };
     for y in 0..12 {
         for x in 0..12 {
             let j = start + y * 24 + x;
-            if x < 11 && (y != 0 || x >= 8) {
+            // 11 full rows provide 241 edge pairs. Remove five pairs
+            // at the tap and add eight upper and twelve lower turnarounds.
+            if shared && y == 11 {
+                continue;
+            }
+            if shared && y == 0 && (matches!(x, 3..=9 | 11)) {
+                edges[j] |= N;
+                edges[j - 24] |= S;
+            }
+            if x < 11 && (y != 0 || x >= if shared { 5 } else { 8 }) {
                 edges[j] |= E;
                 edges[j + 1] |= W;
             }
@@ -321,6 +362,15 @@ impl PairedMemory {
             small_bank(Some(id * 2 + 1)),
         ]))
     }
+    pub(super) fn shared(id: u8) -> Self {
+        Self([
+            bank_grid(Some(2 * id), true),
+            bank_grid(Some(2 * id + 1), true),
+        ])
+    }
+    pub(super) fn shared_lut(&self, x: u32, y: u32) -> u64 {
+        self.0[(x / 12) as usize][(y * 12 + x % 12) as usize]
+    }
     pub fn lut(&self, x: u32, y: u32) -> u64 {
         if x >= 24 || y >= 28 {
             return 0;
@@ -346,4 +396,34 @@ impl PairedMemory {
         Self::start(word, hop, false, 0)?;
         Some(23 + 48 * u64::from(hop) + 24 * u64::from((word / 2) % 2))
     }
+}
+
+// One 12-column burst bank. Share the final row and column with
+// the next bank: the south seam only reflects N, the east seam W.
+// With h storage rows we have (23h-12)-5+8+12 = 23h+3
+// undirected pairs before adding up to h right-hand turnarounds.
+pub(super) fn deep_bank(id: u8, period: u16, pitch: usize) -> Vec<u64> {
+    let h = pitch - 2;
+    let right = usize::from(period) / 2 - (23 * h + 3);
+    assert!(right <= h);
+    let mut edges = vec![0u8; 24 * (pitch + 1)];
+    for y in 0..h {
+        for x in 0..12 {
+            let j = 48 + 24 * y + x;
+            if y == 0 && matches!(x, 3..=9 | 11) {
+                edges[j] |= N;
+                edges[j - 24] |= S;
+            }
+            if (x < 11 && (y != 0 || x >= 5)) || (x == 11 && y >= h - right) {
+                edges[j] |= E;
+                edges[j + 1] |= W;
+            }
+            edges[j] |= S;
+            edges[j + 24] |= N;
+        }
+    }
+    let mut lut = cycle(&mut edges, 48, usize::from(period));
+    lut[48] = pack(|i| route(i, S, N) | route(i, if i & E != 0 { N } else { S }, S));
+    burst_control(&mut lut, id, 12);
+    lut
 }

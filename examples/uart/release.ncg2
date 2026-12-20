@@ -1,0 +1,7 @@
+(namespace rv64
+  (export uart-release)
+  (module uart-release
+    (in rx)
+    (out uart-ready uart-error commit stopped)
+    (def (pc address data uart-ready uart-error commit stopped write)
+      (uart-system rx #x0000000000000000))))

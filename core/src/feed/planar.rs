@@ -2,17 +2,24 @@
 use super::{Netlist, cuts, pack};
 use alloc::{vec, vec::Vec};
 use route::Net;
+pub mod board;
+mod channel;
+mod lanes;
 mod distribute;
+mod encode;
 mod place;
 mod ports;
 mod route;
 pub use ports::{Constraint, Constraints, Port, Side};
+mod seam;
 mod search;
+mod shorten;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Strategy {
     Initial,
     Connected,
+    Datapath,
     Dense,
 }
 pub use search::Search;
@@ -93,6 +100,74 @@ fn group(gates: &[super::Cone]) -> (Vec<super::Cone>, Vec<usize>) {
     (cells, ids)
 }
 impl Planar {
+    pub(crate) fn single(net: &Netlist) -> Option<Self> {
+        let tile = crate::compact::function(net)?;
+        if tile.ripple {
+            let bits = net.inputs / 2;
+            let west = |offset| Port {
+                side: Side::West,
+                offset,
+            };
+            let mut inputs: Vec<_> = (0..bits)
+                .map(|i| west(2 * i))
+                .chain((0..bits).map(|i| west(2 * i + 1)))
+                .collect();
+            if net.inputs % 2 == 1 {
+                inputs.push(Port {
+                    side: Side::North,
+                    offset: 0,
+                });
+            }
+            let mut outputs: Vec<_> = (0..bits).map(|i| west(2 * i)).collect();
+            if net.outputs.len() > bits {
+                outputs.insert(
+                    if tile.carry_first { 0 } else { bits },
+                    Port {
+                        side: Side::South,
+                        offset: 0,
+                    },
+                );
+            }
+            let ticks = u64::from(tile.n);
+            return Some(Self {
+                width: 1,
+                height: tile.height,
+                ticks,
+                inputs,
+                outputs,
+                luts: (0..tile.height).map(|y| tile.lut(0, y)).collect(),
+                logic: (0..bits).map(|x| 2 * x).collect(),
+                regions: Vec::new(),
+                crossings: Vec::new(),
+                traffic: Vec::new(),
+                fanout_edges: [0; 3],
+                edges: 3 * bits - 1,
+                delays: vec![ticks; net.outputs.len()],
+            });
+        }
+        let pins = |n| {
+            [Side::North, Side::East, Side::South, Side::West]
+                .into_iter()
+                .take(n)
+                .map(|side| Port { side, offset: 0 })
+                .collect()
+        };
+        Some(Self {
+            width: 1,
+            height: 1,
+            ticks: 1,
+            inputs: pins(net.inputs),
+            outputs: pins(net.outputs.len()),
+            luts: vec![tile.logic],
+            logic: vec![0],
+            regions: Vec::new(),
+            crossings: Vec::new(),
+            traffic: Vec::new(),
+            edges: 0,
+            fanout_edges: [0; 3],
+            delays: vec![1; net.outputs.len()],
+        })
+    }
     /// Uniformly spaced west ports; input and output indices are independent.
     pub fn row(pin: usize, count: usize, height: usize) -> usize {
         (2 * pin + 1) * height / (2 * count)
@@ -170,32 +245,34 @@ impl Planar {
             .collect();
         let (_, provisional) = ports::fit(&mut nets, n, out, base, width, height, rules)?;
         let traffic = traffic(&regions, &logic, width, n, &nets);
-        place::compact(
-            &shape.boxes,
-            &shape.pos,
-            &mut regions,
-            &mut positions,
-            &nets,
-            width,
-            (base, &provisional),
-        );
-        let mut links = Vec::new();
-        if strategy != Strategy::Initial {
-            for (j, g) in gates.iter().enumerate() {
-                for &(i, _) in &g.terms {
-                    if i >= n {
-                        links.push((ids[i - n], ids[j]));
+        if strategy != Strategy::Datapath {
+            place::compact(
+                &shape.boxes,
+                &shape.pos,
+                &mut regions,
+                &mut positions,
+                &nets,
+                width,
+                (base, &provisional),
+            );
+            let mut links = Vec::new();
+            if strategy != Strategy::Initial {
+                for (j, g) in gates.iter().enumerate() {
+                    for &(i, _) in &g.terms {
+                        if i >= n {
+                            links.push((ids[i - n], ids[j]));
+                        }
                     }
                 }
             }
+            place::repack(
+                &mut regions,
+                &mut positions,
+                width,
+                &links,
+                strategy == Strategy::Dense,
+            );
         }
-        place::repack(
-            &mut regions,
-            &mut positions,
-            width,
-            &links,
-            strategy == Strategy::Dense,
-        );
         for (index, net) in nets.iter_mut().enumerate() {
             if index >= n {
                 net.root = positions[ids[index - n]];
@@ -207,7 +284,12 @@ impl Planar {
             }
         }
         let (mut inputs, mut ports) = ports::fit(&mut nets, n, out, base, width, height, rules)?;
-        if !route::route(width, height, &mut nets, strategy == Strategy::Dense) {
+        if !route::route(
+            width,
+            height,
+            &mut nets,
+            matches!(strategy, Strategy::Dense | Strategy::Datapath),
+        ) {
             return None;
         }
         let (width, height) = ports::compact_runs(
@@ -219,6 +301,25 @@ impl Planar {
             rules,
             (width, height),
         );
+        if matches!(strategy, Strategy::Dense | Strategy::Datapath) {
+            shorten::shorten(width, height, &mut nets);
+        }
+        let (width, height) = if matches!(strategy, Strategy::Dense | Strategy::Datapath) {
+            seam::compact(
+                (width, height),
+                &mut regions,
+                &mut positions,
+                &mut nets,
+                &mut inputs,
+                &mut ports,
+                rules,
+            )
+        } else {
+            (width, height)
+        };
+        if strategy == Strategy::Datapath {
+            shape.refit_lanes(&mut regions, &positions, width, height);
+        }
         let crossings = ports::crossings(&regions, &nets, &inputs, &ports, width, height);
         let mut wires = vec![[0u8; 4]; width * height];
         let mut delays = vec![0; base + out];

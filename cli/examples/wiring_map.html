@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NCG2DLUT　同期回路の配線図</title>
+<style>
+body{background:#101519;color:#e1eaec;font:15px/1.6 system-ui,sans-serif;max-width:1600px;margin:12px auto;padding:0 2%}
+h1{font-size:21px;margin:0}p{margin:6px 0}small{color:#aabdc4}
+main{display:grid;grid-template-columns:110px minmax(0,1fr) 310px;gap:14px}
+canvas{display:block;background:#071017;width:100%;height:68vh;min-height:400px;touch-action:none;cursor:crosshair}
+select,input,button{background:#17262d;color:#cfe5ea;font:inherit;border:1px solid #536a75;padding:2px 5px;max-width:100%}
+button{cursor:pointer}input{width:95px}aside{overflow:auto;max-height:72vh}b{color:#ffc575}a{color:#98dbe5}#status{font:14px monospace}
+@media(max-width:850px){main{grid-template-columns:60px minmax(0,1fr)}aside{grid-column:1/-1}}
+</style>
+<h1>NCG2DLUT　同期回路の全体配線</h1>
+<p id="stats"></p>
+<p><small>左は全体、中央は選択範囲。信号が通る区間を表示する。<span style="color:#67cad2">縦配線</span>　<span style="color:#b396ee">横配線</span>　<b>選択信号</b>　左端の2列が同期・演算部。記憶素子は外部接続。</small></p>
+<p><button id="all">全体</button> <button id="plus">拡大</button> <button id="minus">縮小</button>　行 <input id="row" type="number" min="0" value="0"> <button id="go">移動</button>　<span id="status"></span></p>
+<main><canvas id="mini"></canvas><canvas id="view"></canvas>
+<aside><b>接続先</b><p><select id="storage"></select></p><div id="pins"></div><hr><div id="detail"></div></aside></main>
+<p>ホイールで縦方向の縮尺を変更。クリックで送信元と全参照先を表示。座標と番号は 0 始まり。</p>
+<script>
+const [W,H,N,EI,EO,T,C,G,O,S]=__NET__;
+const el=id=>document.getElementById(id), fmt=x=>x.toLocaleString('ja-JP');
+const end=N+2*G.length, source=i=>i<N?i:N+2*(i-N);
+const refs=C.map(()=>[]), sender=y=>y<N?y:y<end&&(y-N)%2===0?N+(y-N)/2:-1;
+const inputs=y=>sender(y)>=0?[]:y>=end?[O[y-end]]:G[(y-N-1)/2];
+for(let y=N;y<H;y++)for(const i of inputs(y))if(i>=0)refs[i].push(y);
+const lo=[],hi=[];
+for(let i=0;i<C.length;i++){
+ lo[i]=hi[i]=source(i);
+ for(const y of refs[i]){lo[i]=Math.min(lo[i],y);hi[i]=Math.max(hi[i],y)}
+}
+el('stats').textContent=fmt(W)+' × '+fmt(H)+' セル　/　'+fmt(G.length)+' NOR　/　'+fmt(T)+' tick（配線部の更新周期）　/　外部出力 '+EO+' bit';
+const name=i=>i<0?(i===-1?'LOW':'HIGH'):i<N?(i<EI?'入力 ':'記憶読出し ')+i:'NOR '+(i-N);
+let first=0,span=H,pick=0;
+function place(canvas){
+ canvas.width=Math.max(1,Math.round(canvas.clientWidth*devicePixelRatio));
+ canvas.height=Math.round(canvas.clientHeight*devicePixelRatio);
+}
+function paint(canvas,top,rows,overview){
+ const ctx=canvas.getContext('2d'), w=canvas.width,h=canvas.height, dx=w/W,dy=h/rows;
+ const X=x=>Math.floor(x*dx),Y=y=>Math.floor((y-top)*dy);
+ ctx.clearRect(0,0,w,h);
+ ctx.fillStyle='#e3a85e';ctx.fillRect(0,0,Math.max(2,2*dx),h);
+ ctx.fillStyle=dy<1?'#21606a':'#438e9e';
+ for(let i=0;i<C.length;i++)if(C[i]&&hi[i]>=top&&lo[i]<top+rows)
+   ctx.fillRect(X(C[i]),Y(lo[i]),Math.max(1,dx),Math.max(1,(hi[i]-lo[i]+1)*dy));
+ ctx.fillStyle=dy<1?'#9d80d029':'#b499ea80';
+ for(let y=top;y<top+rows;y++){
+  let i=sender(y),right=i>=0?C[i]:Math.max(...inputs(y).map(j=>C[j]||0));
+  ctx.fillRect(0,Y(y),X(right+1),Math.max(1,dy*.6));
+ }
+ if(overview){
+  ctx.strokeStyle='#ffcd73';ctx.lineWidth=2;ctx.strokeRect(1,Y(first)+1,w-2,Math.max(3,span*dy-2));return
+ }
+ ctx.fillStyle='#ffc575';
+ const active=sender(pick)>=0?[sender(pick)]:inputs(pick);
+ for(const i of active)if(i>=0){
+  ctx.fillRect(X(C[i]),Y(lo[i]),Math.max(2,dx),Math.max(1,(hi[i]-lo[i]+1)*dy));
+  for(const y of [source(i),...refs[i]])ctx.fillRect(0,Y(y),X(C[i]+1),Math.max(2,dy*.8))
+ }
+ ctx.fillStyle='white';ctx.fillRect(0,Y(pick),w,1);
+}
+function jump(y,count=span){
+ pick=Math.min(H-1,Math.max(0,Math.floor(y)||0));span=Math.max(Math.min(8,H),Math.min(H,Math.round(count)));
+ first=Math.min(H-span,Math.max(0,pick-Math.floor(span/2)));
+ el('row').value=pick;el('status').textContent='y = '+first+' … '+(first+span-1);
+ let i=sender(pick),title=i>=0?name(i)+' 送信':pick>=end?(pick-end<EO?'外部出力 ':'記憶書込み端子 ')+(pick-end):'NOR '+Math.floor((pick-N)/2)+' 入力';
+ let text='<b>行 '+pick+'　'+title+'</b>';
+ for(const j of i>=0?[i]:inputs(pick)){
+  text+='<p>'+name(j)+'</p>';if(j<0)continue;
+  text+='配線列 '+(C[j]||'未使用')+'　送信行 <button onclick="jump('+source(j)+')">'+source(j)+'</button><p>参照先 '+refs[j].length+' 件</p>'+refs[j].map(y=>'<button onclick="jump('+y+')">'+y+'</button>').join(' ');
+ }
+ el('detail').innerHTML=text;
+ paint(el('mini'),0,H,true);paint(el('view'),first,span,false);
+}
+function resize(){place(el('mini'));place(el('view'));jump(pick)}
+const storage=el('storage');
+storage.add(new Option('外部出力','-1'));
+S.forEach(([a,b,c,d,k],i)=>storage.add(new Option('#'+i+'　'+(k?'RAM '+2**k+' × ':'Latch ')+(b-a)+' bit',i)));
+storage.onchange=()=>{
+ const i=+storage.value;
+ if(i<0){el('pins').textContent='出力 '+EO+' bit';jump(end,EO+10);return}
+ const [a,b,c,d,k]=S[i],r=end+c;
+ el('pins').innerHTML='<button onclick="jump('+a+',128)">読出し行 '+a+'–'+(b-1)+'</button><p><button onclick="jump('+r+',128)">駆動行 '+r+'–'+(end+d-1)+'</button></p>'+(k?'アドレス '+k+' bit、':'')+'データ '+(b-a)+' bit、WE 1 bit';
+ jump(a,128)
+};
+el('go').onclick=()=>jump(+el('row').value,Math.min(span,256));
+el('plus').onclick=()=>jump(pick,span/2);el('minus').onclick=()=>jump(pick,span*2);el('all').onclick=()=>jump(pick,H);
+el('mini').onclick=e=>jump(e.offsetY/el('mini').clientHeight*H,Math.min(span,2048));
+el('view').onclick=e=>jump(first+e.offsetY/el('view').clientHeight*span);
+el('view').onwheel=e=>{e.preventDefault();jump(first+e.offsetY/el('view').clientHeight*span,span*(e.deltaY>0?1.5:0.66))};
+window.onresize=resize;resize();storage.onchange();jump(0,H);
+</script>

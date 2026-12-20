@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
+mod history;
 mod source;
+mod split;
 use ncg22ncg2dlut_core::{binary, compact};
 use std::{
     env, fs,
@@ -10,6 +12,102 @@ use std::{
 
 fn run() -> Result<(), String> {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
+    let mut name = None;
+    while let Some(i) = args.iter().position(|s| s == "--profile") {
+        if name.is_some() {
+            return Err("duplicate --profile".into());
+        }
+        let value = args
+            .get(i + 1)
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty() && !s.starts_with('-'))
+            .ok_or("missing profile name")?;
+        name = Some(value.to_owned());
+        args.drain(i..=i + 1);
+    }
+    let profile = name.as_deref();
+    if args.first().is_some_and(|s| s == "--history") {
+        if args.len() != 2 {
+            return Err("usage: --history PROJECT.toml".into());
+        }
+        let (_, m) = source::read_profile(Path::new(&args[1]), profile)?;
+        let net = ncg22ncg2dlut_core::reduce::reduce(&m.net).map_err(|e| format!("{e:?}"))?;
+        print!("{}", history::report(&m, &net));
+        return Ok(());
+    }
+    let fold = args.first().is_some_and(|s| s == "--fold");
+    if fold || args.first().is_some_and(|s| s == "--clocked") {
+        if args.len() != 4 {
+            return Err("usage: --clocked COLUMNS PROJECT.toml NEW_DIR".into());
+        }
+        let columns = args[1]
+            .to_str()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| (1..=256).contains(v))
+            .ok_or("invalid columns")?;
+        let (_, m) = source::read_profile(Path::new(&args[2]), profile)?;
+        return split::run(
+            &m,
+            None,
+            Some(Path::new(&args[3])),
+            Some(columns),
+            true,
+            fold,
+            None,
+        );
+    }
+    let boundary = if args.first().is_some_and(|s| s == "--boundary") {
+        let n = args
+            .get(1)
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or("expected --boundary MAX_CONTROL_GATES --join COLUMNS --split MAX_GATES")?;
+        args.drain(..2);
+        Some(n)
+    } else {
+        None
+    };
+    let system = args.first().is_some_and(|s| s == "--system");
+    if system {
+        args.remove(0);
+    }
+    let join = if args.first().is_some_and(|s| s == "--join") {
+        let columns = args
+            .get(1)
+            .and_then(|a| a.to_str())
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| (2..=256).contains(&v))
+            .ok_or("expected --join COLUMNS (2..256) --split MAX_GATES")?;
+        args.drain(..2);
+        Some(columns)
+    } else {
+        None
+    };
+    if (system || boundary.is_some()) && join.is_none() {
+        return Err("--system requires --join COLUMNS --split MAX_GATES".into());
+    }
+    if args.first().is_some_and(|s| s == "--split") {
+        if !(3..=4).contains(&args.len()) {
+            return Err("usage: --split MAX_GATES PROJECT.toml [NEW_DIR]".into());
+        }
+        let limit = args[1]
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or("invalid block size")?;
+        let (_, m) = source::read_profile(Path::new(&args[2]), profile)?;
+        return split::run(
+            &m,
+            Some(limit),
+            args.get(3).map(Path::new),
+            join,
+            system || boundary.is_some(),
+            false,
+            boundary,
+        );
+    }
+    if join.is_some() {
+        return Err("--join requires --split".into());
+    }
     use ncg22ncg2dlut_core::feed::Objective;
     let planar = if args.first().is_some_and(|a| a == "--planar") && args.len() >= 3 {
         args.remove(0);
@@ -37,6 +135,45 @@ fn run() -> Result<(), String> {
     } else {
         0
     };
+    let bus_only = planar.is_some() && args.first().is_some_and(|a| a == "--bus-only");
+    if bus_only {
+        args.remove(0);
+    }
+    let mut scopes = Vec::new();
+    while planar.is_some()
+        && args.first().is_some_and(|a| {
+            a == "--channels"
+                || a == "--encoded-channels"
+                || a == "--bus-channels"
+                || a == "--return-channels"
+                || a == "--hybrid-channels"
+        })
+    {
+        let mode = args[0].to_string_lossy().into_owned();
+        args.remove(0);
+        let limits = args
+            .first()
+            .and_then(|s| s.to_str())
+            .ok_or("missing --channels limits")?;
+        for token in limits.split(',') {
+            let n = token
+                .parse::<usize>()
+                .map_err(|_| "invalid --channels limit")?;
+            if !scopes.contains(&(mode.clone(), n)) {
+                scopes.push((mode.clone(), n));
+            }
+        }
+        args.remove(0);
+    }
+    if bus_only
+        && (rounds != 0
+            || scopes.is_empty()
+            || scopes.iter().any(|(m, _)| {
+                m != "--bus-channels" && m != "--return-channels" && m != "--hybrid-channels"
+            }))
+    {
+        return Err("--bus-only requires --bus-channels, --return-channels or --hybrid-channels and excludes other layouts and refinement".into());
+    }
     let objective = if args.first().is_some_and(|a| a == "--ticks-first") {
         args.remove(0);
         Objective::Ticks
@@ -55,32 +192,11 @@ fn run() -> Result<(), String> {
     };
     if !(1..=2).contains(&args.len()) {
         return Err(
-            "usage: ncg22ncg2dlut [--planar WIDTHxHEIGHT [--refine N]] [--ticks-first] [--block M] PROJECT.toml [OUTPUT.ncg2dlut]"
+            "usage: ncg22ncg2dlut [--profile NAME] [--planar WIDTHxHEIGHT [--refine N | --bus-only] [--channels LIMIT,...] [--encoded-channels LIMIT,...] [--bus-channels LIMIT,...] [--return-channels LIMIT,...] [--hybrid-channels LIMIT,...]] [--ticks-first] [--block M] PROJECT.toml [OUTPUT.ncg2dlut]"
                 .into(),
         );
     }
-    let path = Path::new(&args[0]);
-    let root = path.parent().ok_or("invalid project path")?;
-    let read = |p: &Path| fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
-    let project = read(path)?
-        .parse::<toml::Table>()
-        .map_err(|e| e.to_string())?;
-    let entry = project
-        .get("entry")
-        .and_then(toml::Value::as_str)
-        .ok_or("missing entry")?;
-    let files = project
-        .get("sources")
-        .and_then(toml::Value::as_array)
-        .ok_or("missing sources")?;
-    let sources = files
-        .iter()
-        .map(|p| read(&root.join(p.as_str().ok_or("invalid source path")?)))
-        .collect::<Result<Vec<_>, _>>()?;
-    let machine = source::lower_vm(
-        &sources.iter().map(String::as_str).collect::<Vec<_>>(),
-        entry,
-    )?;
+    let (entry, machine) = source::read_profile(Path::new(&args[0]), profile)?;
     let h = &machine.hierarchy;
     println!(
         "reachable modules={} functions={} calls={} direct_nors={} depth={}",
@@ -90,27 +206,70 @@ fn run() -> Result<(), String> {
         if !machine.combinational || m != 1 {
             return Err("planar placement requires a function".into());
         }
-        let mut search = ncg22ncg2dlut_core::feed::planar::Search::new(
-            &machine.net,
-            &machine.regions,
-            width,
-            height,
-        )
-        .ok_or("no legal routing at these dimensions")?;
-        for _ in 0..rounds {
-            let accepted = search.step();
-            let best = search.best();
+        let mut f = if bus_only {
+            None
+        } else {
+            ncg22ncg2dlut_core::feed::planar::Search::new(
+                &machine.net,
+                &machine.regions,
+                width,
+                height,
+            )
+            .map(|mut search| {
+                for _ in 0..rounds {
+                    let accepted = search.step();
+                    let best = search.best();
+                    eprintln!(
+                        "round={} moves={} accepted={accepted} best={}x{} ticks={} edges={}",
+                        search.rounds(),
+                        search.moves(),
+                        best.width,
+                        best.height,
+                        best.ticks,
+                        best.edges
+                    );
+                }
+                search.finish()
+            })
+        };
+        for (mode, limit) in scopes {
+            use ncg22ncg2dlut_core::feed::planar::Planar;
+            let generator = if mode == "--hybrid-channels" {
+                Planar::hybrid_channels
+            } else if mode == "--return-channels" {
+                Planar::return_channels
+            } else if mode == "--bus-channels" {
+                Planar::bus_channels
+            } else if mode == "--encoded-channels" {
+                Planar::encoded_channels
+            } else {
+                Planar::channels
+            };
+            let Some(candidate) = generator(&machine.net, &machine.regions, width, height, limit)
+            else {
+                eprintln!("{mode} {limit} unrouted");
+                continue;
+            };
+            let score = |p: &Planar| {
+                (
+                    p.width as u128 * p.height as u128 * p.ticks as u128,
+                    p.edges,
+                )
+            };
+            let accepted = f.as_ref().is_none_or(|old| score(&candidate) < score(old));
             eprintln!(
-                "round={} moves={} accepted={accepted} best={}x{} ticks={} edges={}",
-                search.rounds(),
-                search.moves(),
-                best.width,
-                best.height,
-                best.ticks,
-                best.edges
+                "{mode} {limit} accepted={accepted} grid={}x{} ticks={} edges={} logic={}",
+                candidate.width,
+                candidate.height,
+                candidate.ticks,
+                candidate.edges,
+                candidate.logic.len()
             );
+            if accepted {
+                f = Some(candidate);
+            }
         }
-        let f = search.finish();
+        let f = f.ok_or("no legal routing at these dimensions")?;
         let pins = |list: &[ncg22ncg2dlut_core::feed::planar::Port]| {
             list.iter()
                 .map(|p| [p.side as usize, p.offset])
@@ -145,7 +304,8 @@ fn run() -> Result<(), String> {
     let net = if machine.combinational {
         &machine.net
     } else {
-        reduced = ncg22ncg2dlut_core::reduce::reduce(&machine.net).map_err(|e| format!("{e:?}"))?;
+        reduced =
+            ncg22ncg2dlut_core::reduce::for_layout(&machine.net).map_err(|e| format!("{e:?}"))?;
         println!(
             "original_gates={} reduced_gates={}",
             machine.net.gates.len(),

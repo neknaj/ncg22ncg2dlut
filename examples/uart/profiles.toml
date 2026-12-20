@@ -1,0 +1,39 @@
+sources = [
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/decode.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/boot-rom.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/fetch-boot.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/arithmetic.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/program-counter.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/register-file.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/execute-boot.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/boot-machine.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/execute-control.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/execute-load.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/execute-logic.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/execute-alu.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/multiply-wide.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/subword-memory.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/execute-subword.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/firmware-dispatch.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/firmware-engine.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/selfhost-map.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/uart-ram-map.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/uart-ram.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/uart-rx.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/uart-word-buffer.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/uart-boot-mmio.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/uart-access.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/uart-boot-rom.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/uart-boot-fetch.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/uart-pc.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/uart-firmware-machine.ncg2",
+    "../../../../circuitgame2/run_baremetal_rust_ncg2_cpu/circuit/uart-system.ncg2",
+    "release.ncg2",
+]
+entry = "::rv64::uart-system"
+
+[profile.debug]
+entry = "::rv64::uart-system"
+
+[profile.release]
+entry = "::rv64::uart-release"

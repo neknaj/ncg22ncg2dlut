@@ -1,0 +1,92 @@
+<!doctype html><html lang="ja"><meta charset=utf-8><title>CPU-04 · UART release</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111721;color:#e8e9e9;font:14px/1.65 system-ui;display:grid;grid-template-columns:285px 1fr 1fr;height:100vh}
+aside{padding:15px;overflow:auto;background:#182232}section{display:grid;grid-template-rows:36px 1fr;min-width:0;min-height:0;border-left:1px solid #394353}header{padding:6px 12px;background:#202b3b}canvas{width:100%;height:100%;min-height:0;touch-action:none;cursor:crosshair}
+h2{margin:0;font-weight:500}small{color:#acbecd}button,input,select{background:#243246;border:1px solid #485972;color:inherit;padding:5px;margin:2px;cursor:pointer}button:hover{background:#3c526d}select,input{width:97%}b{color:#ffd897}#info{word-break:break-word}hr{border:0;border-bottom:1px solid #415061}
+</style>
+<aside><h2>CPU-04　UART</h2><small>release　/　配置試作・起動未確認</small>
+<p id=stats></p><div id=nav></div><hr>
+<span style="color:#ffd276">■ 論理 B</span>　<span style="color:#ef92b7">■ ラッチ R</span><br>
+<span style="color:#9ac4ff">■ 入力元</span>　<span style="color:#9ee7bc">■ 出力先</span>
+<p><input id=query placeholder="B12、R42、Stack、commit"><select id=list></select></p>
+<div id=info>区画を選択すると座標・接続先を表示する。<br>ドラッグで移動、ホイールで拡大、Alt＋左で戻る。</div>
+<hr><small id=xy></small></aside>
+<section><header>区画と接続　/　信号の接続関係</header><canvas id=plan></canvas></section>
+<section><header>出力方向数　<span style="color:#87aee4">1</span>　<span style="color:#48bdba">2</span>　<span style="color:#f3b755">3</span>　<span style="color:#f48178">4</span></header><canvas id=wires></canvas></section>
+<script src=data.js></script><script>
+const {w,h,items,top:by,bw,bh,ram,clock,left}=layout, $=id=>document.getElementById(id), p=$('plan'), q=$('wires')
+$('stats').innerHTML=w+' × '+h+'　'+(w*h).toLocaleString()+' セル<br>周期 '+layout.period.toLocaleString()+' tick<br>観測 '+layout.observe.toLocaleString()+' tick'
+let images=[],cx,cy,z,sel=-1,links=new Map(),colors=['#9cd6c5','#82b6ef','#ba9ae8','#e39f82','#6eccda']
+for(let y=0;y<h;y+=2048){let im=new Image();im.onload=draw;im.src=y+'.png';images.push(im)}
+let parts=[['全体',0,0,w,h],['クロック',0,0,w,clock+1],['RAM応答保持・分配',0,clock+1,w,by-clock-1],['CPU',left,by,bw,bh],['アドレス・書込・読出',0,by+bh,w,ram-by-bh],['RAM',0,ram,w,h-ram]]
+let banks=items.filter(a=>a[7]===-1),names=[...new Set(banks.map(a=>a[0].split(' ·')[0]))]
+function frame(a){cx=a[1]+a[3]/2;cy=a[2]+a[4]/2;z=Math.min(p.clientWidth/(a[3]+8),p.clientHeight/(a[4]+8))*.9}
+function link(id,name,parent){let b=document.createElement('button');b.textContent=name;b.onclick=()=>location.hash=id;parent.append(b)}
+parts.forEach((a,i)=>link('area'+i,a[0],$('nav')))
+names.forEach((n,i)=>link('ram'+i,n,$('nav')))
+function menu(){let l=$('list');l.replaceChildren(new Option('区画を選択',''));items.forEach((a,i)=>{if(l.length<501&&a[0].toLowerCase().includes($('query').value.toLowerCase()))l.add(new Option(a[0],i))})}
+menu();$('query').oninput=menu;$('list').onchange=e=>{if(e.target.value!=='')location.hash='tile'+e.target.value}
+function change(){
+let key=location.hash.slice(1), i=Number(key.replace(/\D/g,''));sel=-1;links.clear()
+let info=$('info');info.textContent='区画をクリックして接続を表示。ドラッグで移動、ホイールで拡大、Alt＋左で戻る。'
+if(key.startsWith('tile')&&items[i]){
+ sel=i;let a=items[i];frame(a);z=Math.min(z,4)
+ info.innerHTML='<b>'+a[0]+'</b><br>('+a[1]+', '+a[2]+')　'+a[3]+' × '+a[4]+'<br>'+ (a[7]>0?a[7]+(a[0].startsWith('B')?' LUT tick　':layout.rings?' NCG2 tick　':' tick　'):'')+'入力 '+a[5].length+'　出力 '+a[6].length
+ for(let d of [0,1]){
+ let target=new Set(a[5+d]);let choices=[]
+ items.forEach((b,j)=>{if(j!==i&&b[6-d].some(v=>target.has(v))){choices.push(j);links.set(j,d)}})
+ let title=document.createElement('p');title.textContent=(d?'出力先':'入力元')+'　'+choices.length;info.append(title)
+ choices.forEach(j=>link('tile'+j,items[j][0],info))
+ }
+}else if(key.startsWith('ram')&&names[i]){
+ let rows=banks.filter(a=>a[0].startsWith(names[i]+' ·'));frame(['',rows[0][1],ram,rows.reduce((n,a)=>n+a[3],0),Math.max(...rows.map(a=>a[4]))])
+ info.textContent=names[i]+'　'+rows.length+' バンク';rows.forEach(a=>link('tile'+items.indexOf(a),a[0],info))
+}else frame(parts[i]||parts[0])
+draw()}
+function draw(){
+ for(let el of [p,q]){
+ let W=el.width=el.clientWidth,H=el.height=el.clientHeight,c=el.getContext('2d'),X=x=>W/2+(x-cx)*z,Y=y=>H/2+(y-cy)*z
+ c.imageSmoothingEnabled=z<1;c.globalAlpha=el===p?.26:1
+ images.forEach((im,i)=>{if(im.naturalWidth)c.drawImage(im,X(0),Y(i*2048),w*z,im.height*z)})
+ c.globalAlpha=1
+ function box(a,color,label,fill=true){
+ let [n,x,y,u,v]=a,l=X(x),t=Y(y),r=u*z,b=v*z;if(l>W||t>H||l+r<0||t+b<0)return
+ if(fill){c.fillStyle=color;c.fillRect(l,t,Math.max(1.3,r),Math.max(1.3,b))}
+ else{c.strokeStyle=color;c.strokeRect(l,t,r,b)}
+ if(label){c.font='12px system-ui';let len=c.measureText(n).width;let tx=Math.max(1,l),ty=Math.max(0,t);c.fillStyle='#10151eed';c.fillRect(tx,ty,len+8,18);c.fillStyle=color;c.fillText(n,tx+4,ty+13)}
+ }
+ if(el===p){
+ parts.slice(1,5).forEach(a=>box(a,'#b3c8e3',false,false))
+ items.forEach((a,i)=>{let k=a[7],col=k===-1?colors[names.indexOf(a[0].split(' ·')[0])]:k===0?'#ef92b7':'#ffd276'
+ if(k===-1){box(a,col+'44',false);box(a,col,a[3]*z>160,false)}
+ else box(a,col,a[3]*z>54&&a[4]*z>21)})
+ if(z<.45){
+ const call=(label,x,y,side,target,color)=>{
+ let line=side===1?X(w)+12:X(0)-12,tx=side===1?line+4:line-4
+ if(y<0||y>H)return
+ c.beginPath();c.strokeStyle=color;c.moveTo(x,y);c.lineTo(line,target);c.stroke()
+ c.textAlign=side===1?'left':'right';c.fillStyle=color;c.font='12px system-ui';c.fillText(label,tx,target+4);c.textAlign='left'
+ }
+ if(z*w<W-225){
+ parts.slice(1,5).forEach((a,i)=>{let y=Y(a[2]+a[4]/2);call(a[0],X(a[1]),y,-1,i<2?Y(0)+i*24:y,'#d0deee')})
+ names.forEach((n,i)=>{let a=banks.find(b=>b[0].startsWith(n+' ·'));let side=i<2?-1:1
+ let ty=Y(ram)+(i<2?[24,135][i]:[90,26,166][i-2]);call(n,X(a[1]+a[3]/2),Y(ram)+2,side,ty,colors[i])})
+ }else if(z>.15){parts.slice(1,5).forEach(a=>box(a,'#d8e8ff',true,false))}
+ }
+ }
+ if(sel>=0){let a=items[sel];for(let [j,d] of links){let b=items[j],color=d?'#9ee7bc':'#9ac4ff'
+ if(el===p){c.strokeStyle=color;c.beginPath();c.moveTo(X(a[1]+a[3]/2),Y(a[2]+a[4]/2));c.lineTo(X(b[1]+b[3]/2),Y(b[2]+b[4]/2));c.stroke();box(b,color,false,false)}}
+ box(a,'#fff',true,false)}
+ }
+}
+for(let el of [p,q]){
+ let drag=null
+ el.onwheel=e=>{e.preventDefault();let x=e.offsetX-el.width/2,y=e.offsetY-el.height/2,s=z;z=Math.min(40,Math.max(.015,z*Math.exp(-e.deltaY*.0015)));cx+=x/s-x/z;cy+=y/s-y/z;draw()}
+ el.onpointerdown=e=>{el.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,cx,cy]}
+ el.onpointermove=e=>{if(drag){cx=drag[2]+(drag[0]-e.clientX)/z;cy=drag[3]+(drag[1]-e.clientY)/z;draw()}
+ let x=cx+(e.offsetX-el.width/2)/z,y=cy+(e.offsetY-el.height/2)/z;$('xy').textContent='x '+Math.floor(x)+'　y '+Math.floor(y)}
+ el.onpointerup=e=>{if(!drag)return;let dist=Math.hypot(e.clientX-drag[0],e.clientY-drag[1]);drag=null;if(dist>4)return
+ let x=cx+(e.offsetX-el.width/2)/z,y=cy+(e.offsetY-el.height/2)/z,near=6/z,id=-1;items.forEach((a,i)=>{let d=Math.hypot(Math.max(a[1]-x,x-a[1]-a[3],0),Math.max(a[2]-y,y-a[2]-a[4],0));if(d<near){near=d;id=i}});if(id>=0)location.hash='tile'+id}
+}
+onhashchange=change;onresize=draw;change()
+</script></html>

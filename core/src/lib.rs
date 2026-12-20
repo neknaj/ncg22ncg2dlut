@@ -8,7 +8,9 @@ pub mod compact;
 pub mod feed;
 pub mod memory;
 pub mod reduce;
+pub mod ring_bus;
 pub mod shift;
+pub mod split;
 pub mod slices;
 mod tracks;
 
@@ -108,6 +110,16 @@ impl Layout<'_> {
     }
     pub fn height(&self) -> u32 {
         self.height
+    }
+    /// Shared vertical track carrying this source during its live interval.
+    pub fn signal_column(&self, signal: Wire) -> Option<u32> {
+        let i = match signal {
+            Wire::Input(i) if i < self.net.inputs => i,
+            Wire::Gate(i) if i < self.net.gates.len() => self.net.inputs + i,
+            _ => return None,
+        };
+        let x = self.tracks.column(i);
+        (x != 0).then_some(x as u32)
     }
     /// The clock wave follows the input wave down the rows.
     pub fn timing(&self) -> Timing {

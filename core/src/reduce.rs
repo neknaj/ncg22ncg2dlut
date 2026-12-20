@@ -52,6 +52,16 @@ impl Partition {
 /// A NOR with a HIGH operand is LOW from reset. A NOR of two LOW operands
 /// must remain clocked: replacing it by HIGH would change tick zero.
 pub fn reduce(net: &Netlist) -> Result<Netlist, Error> {
+    quotient(net, false)
+}
+
+/// Choose a synchronous gate order using actual track allocation.
+/// All outputs (including storage drives) retain their original indices.
+pub fn for_layout(net: &Netlist) -> Result<Netlist, Error> {
+    quotient(net, true)
+}
+
+fn quotient(net: &Netlist, optimize: bool) -> Result<Netlist, Error> {
     let n = net.gates.len();
     let mut low = vec![false; n];
     let check = |wire| match wire {
@@ -141,7 +151,7 @@ pub fn reduce(net: &Netlist) -> Result<Netlist, Error> {
         Wire::Gate(i) => Wire::Gate(p.class[i]),
         x => x,
     };
-    Ok(Netlist {
+    let base = Netlist {
         inputs: net.inputs,
         outputs: net.outputs.iter().copied().map(remap).collect(),
         gates: p
@@ -152,7 +162,69 @@ pub fn reduce(net: &Netlist) -> Result<Netlist, Error> {
                 NorGate { left, right }
             })
             .collect(),
-    })
+    };
+    if !optimize {
+        return Ok(base);
+    }
+    let mut order: Vec<_> = (0..base.gates.len()).collect();
+    order.sort_unstable_by_key(|&i| p.blocks[i].iter().min().copied());
+    let cost = |n: &Netlist| {
+        let t = crate::tracks::assign(n);
+        (t.width, t.start)
+    };
+    let mut score = cost(&base);
+    let mut best = None;
+    for trial in 0..3 {
+        if trial != 0 {
+            // Place each output's dependencies together. Mark on entry to
+            // break feedback cycles, emit on exit to keep users near drivers.
+            order.clear();
+            let mut seen = vec![false; base.gates.len()];
+            let mut work: Vec<_> = base.outputs.iter().map(|&w| (w, false)).collect();
+            if trial == 1 {
+                work.reverse();
+            }
+            while let Some((w, exit)) = work.pop() {
+                let Wire::Gate(i) = w else { continue };
+                if exit {
+                    order.push(i);
+                } else if !seen[i] {
+                    seen[i] = true;
+                    let g = base.gates[i];
+                    work.extend([(w, true), (g.right, false), (g.left, false)]);
+                }
+            }
+        }
+        debug_assert_eq!(order.len(), base.gates.len());
+        let mut pos = vec![0; order.len()];
+        for (i, &j) in order.iter().enumerate() {
+            pos[j] = i;
+        }
+        let rename = |w| match w {
+            Wire::Gate(i) => Wire::Gate(pos[i]),
+            x => x,
+        };
+        let alt = Netlist {
+            inputs: base.inputs,
+            outputs: base.outputs.iter().copied().map(rename).collect(),
+            gates: order
+                .iter()
+                .map(|&i| {
+                    let g = base.gates[i];
+                    NorGate {
+                        left: rename(g.left),
+                        right: rename(g.right),
+                    }
+                })
+                .collect(),
+        };
+        let s = cost(&alt);
+        if s < score {
+            best = Some(alt);
+            score = s;
+        }
+    }
+    Ok(best.unwrap_or(base))
 }
 
 /// Share identical NORs and prune unreachable gates in topological functions.
@@ -402,7 +474,9 @@ mod tests {
                 gates: (0..32).map(|_| nor(wire(), wire())).collect(),
                 outputs: (0..32).map(Gate).collect(),
             };
-            let reduced = reduce(&net).unwrap();
+            let base = reduce(&net).unwrap();
+            let reduced = for_layout(&net).unwrap();
+            assert!(reduced.layout().unwrap().width() <= base.layout().unwrap().width());
             let mut a = vec![false; net.gates.len()];
             let mut b = vec![false; reduced.gates.len()];
             for _ in 0..64 {

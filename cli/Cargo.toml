@@ -12,4 +12,5 @@ path = "src/main.rs"
 ncg22ncg2dlut-core = { path = "../core" }
 circuitgame2-core = { git = "https://github.com/neknaj/circuitgame2-core", rev = "1a5a93164f37e328b6e3cdc4358906ef05b96d79" }
 
-toml = '0.8.23'
+toml = "0.8.23"
+serde = { version = "1", features = ["derive"] }

@@ -34,3 +34,25 @@ PowerShell では `Get-Content -Encoding UTF8 -Tail 1 reference.txt` で最終�
 | 193 | stopped | 0 |
 
 変換後は各出力に対応する境界位置とサンプリング時刻を記録し、リセット時から各 NCG2 tick に対応する出力列を参照出力と比較する。配線や同期のために追加した遅延は時刻の対応に含める。最終値だけが一致しても、途中のクロックや状態更新のずれは検出できない。
+
+## UART ブートの結合試験
+
+上流の `run_baremetal_rust_ncg2_cpu` のリビジョン `a765a2418d266c1ca26c754412ab25059faeb58c` を隣のディレクトリに置いた場合、次のコマンドで変換器の縮約後の同期 NOR 回路を実行できる。
+
+```sh
+cargo run --release --locked --example uart_boot -- ../run_baremetal_rust_ncg2_cpu/uart-boot.toml
+```
+
+`::rv64::uart-system` の入力は RX と観測アドレスの計65 bit、出力は PC、バスアドレス、読出しデータ、ready、error、commit、stopped、書込み許可の計197 bit である。試験中の観測アドレスは `0x10020` に固定する。
+
+RX を16 tick High にした後、語数2と機械語2語を下位バイトから送信する。各バイトは 8N1、LSB first、16 NCG2 tick/bit とする。各語の送信後は ready の立上がりと立下がりを確認して次の語へ進む。
+
+| NCG2 tick | 観測内容 |
+|---:|---|
+| 13,469 | 語数の ACK |
+| 19,685 / 20,721 | 1語目を `0x10000` に書込み、ACK |
+| 29,009 / 30,045 | 2語目を `0x10008` に書込み、ACK |
+| 38,333 | アプリが `0x10020` に書込み |
+| 38,475 | PC が `0x1000c`、観測値が42 |
+
+この試験では Rust 側でラッチと RAM を同期更新する。物理配置後の検証では、NCG2 と NCG2DLUT の tick 対応に従って RX を駆動し、各観測時刻の公開出力197 bit を照合する。

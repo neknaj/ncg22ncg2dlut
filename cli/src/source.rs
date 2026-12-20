@@ -328,6 +328,121 @@ fn hierarchy(
     Ok(result)
 }
 
+#[allow(dead_code)]
+pub fn read_project(path: &std::path::Path) -> Result<(String, Machine), String> {
+    read_profile(path, None)
+}
+pub fn read_profile(
+    path: &std::path::Path,
+    profile: Option<&str>,
+) -> Result<(String, Machine), String> {
+    use std::fs;
+    let root = path.parent().ok_or("invalid project path")?;
+    #[derive(serde::Deserialize)]
+    struct Project {
+        sources: Vec<String>,
+        entry: Option<String>,
+        #[serde(default)]
+        profile: std::collections::BTreeMap<String, Profile>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Profile {
+        entry: String,
+    }
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let config: Project = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let entry = match profile {
+        Some(name) => config
+            .profile
+            .get(name)
+            .ok_or_else(|| format!("unknown profile: {name}"))?
+            .entry
+            .as_str(),
+        None => config.entry.as_deref().unwrap_or("::main"),
+    };
+    let sources = config
+        .sources
+        .iter()
+        .map(|v| {
+            let p = root.join(v);
+            fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut m = lower_vm(
+        &sources.iter().map(String::as_str).collect::<Vec<_>>(),
+        entry,
+    )?;
+    if !m.storage.is_empty() {
+        prune_storage(&mut m);
+    }
+    Ok((entry.to_owned(), m))
+}
+
+// A storage device is live iff a read bit reaches an observed output
+// directly or through the drive pins of another live device.
+fn prune_storage(m: &mut Machine) {
+    let mut owner = vec![None; m.net.inputs];
+    for (i, s) in m.storage.iter().enumerate() {
+        owner[s.read.clone()].fill(Some(i));
+    }
+    let mut live = vec![false; m.storage.len()];
+    let mut gates = vec![false; m.net.gates.len()];
+    let mut queue = m.net.outputs[..m.external_outputs].to_vec();
+    while let Some(w) = queue.pop() {
+        match w {
+            Wire::Gate(i) if !gates[i] => {
+                gates[i] = true;
+                let g = m.net.gates[i];
+                queue.extend([g.left, g.right]);
+            }
+            Wire::Input(i) => {
+                if let Some(k) = owner[i]
+                    && !live[k]
+                {
+                    live[k] = true;
+                    queue.extend_from_slice(&m.net.outputs[m.storage[k].drive.clone()]);
+                }
+            }
+            _ => (),
+        }
+    }
+    if live.iter().all(|&v| v) {
+        return;
+    }
+    let mut map: Vec<_> = (0..m.net.inputs).map(Wire::Input).collect();
+    let mut inputs = m.external_inputs;
+    let mut outputs = m.net.outputs[..m.external_outputs].to_vec();
+    for (s, keep) in m.storage.iter_mut().zip(&live) {
+        if !keep {
+            map[s.read.clone()].fill(Wire::Constant(false));
+            continue;
+        }
+        let start = inputs;
+        for pin in &mut map[s.read.clone()] {
+            *pin = Wire::Input(inputs);
+            inputs += 1;
+        }
+        s.read = start..inputs;
+        let start = outputs.len();
+        outputs.extend_from_slice(&m.net.outputs[s.drive.clone()]);
+        s.drive = start..outputs.len();
+    }
+    let mut keep = live.into_iter();
+    m.storage.retain(|_| keep.next().unwrap());
+    m.net.inputs = inputs;
+    m.net.outputs = outputs;
+    for pin in m.net.outputs.iter_mut().chain(
+        m.net
+            .gates
+            .iter_mut()
+            .flat_map(|g| [&mut g.left, &mut g.right]),
+    ) {
+        if let Wire::Input(i) = *pin {
+            *pin = map[i];
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,4 +524,52 @@ mod tests {
         );
         assert_eq!(m.net.gates.len(), 2);
     }
+
+    #[test]
+    fn unused_storage_does_not_survive_an_output_cut() {
+        let mut m=lower_vm(&["(using nor) (latch cell (width 1)) (module store (in d en) (out q) (def unused (cell d en)) (def tmp (cell d en)) (def q (cell tmp en)))"],"::store").unwrap();
+        prune_storage(&mut m);
+        assert_eq!(m.storage.len(), 2);
+        assert_eq!(m.net.inputs, 4);
+        assert_eq!(m.net.outputs.len(), 5);
+        assert_eq!(m.storage[1].drive, 3..5);
+        assert_eq!(m.net.outputs[0], Wire::Input(3));
+        assert_eq!(m.net.outputs[3], Wire::Input(2));
+    }
+}
+
+#[test]
+fn profile_selects_the_observable_interface() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("ncg-profile-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("project.toml");
+    fs::write(
+        &config,
+        r#"sources = ["source.ncg2"]
+entry = "::full"
+[profile.release]
+entry = "::small"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("source.ncg2"),
+        "(using nor)
+(module full (in a b) (out y) (def y (nor a b)))
+(module small (in a) (out y) (def y (nor a a)))",
+    )
+    .unwrap();
+    assert_eq!(read_profile(&config, None).unwrap().1.external_inputs, 2);
+    assert_eq!(
+        read_profile(&config, Some("release"))
+            .unwrap()
+            .1
+            .external_inputs,
+        1
+    );
+    assert!(read_profile(&config, Some("missing")).is_err());
+    fs::remove_file(config).unwrap();
+    fs::remove_file(dir.join("source.ncg2")).unwrap();
+    fs::remove_dir(dir).unwrap();
 }
