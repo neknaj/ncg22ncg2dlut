@@ -4,9 +4,10 @@
 //!
 //! Time is counted in micro-operation periods of PERIOD ticks starting at
 //! `origin`, the tick at which the token first leaves the T chain's cell 0.
-//! Every timed control signal is a tap of the T chain (two-tick token) or the
-//! W chain (128-tick window), routed with an exact wire count so that it
-//! reaches its consumer at the planned tick.
+//! Every timed control signal is a tap of the T chain (a two-tick token per
+//! period), routed with an exact wire count so that it reaches its consumer
+//! at the planned tick. A 128-tick window is a set/reset latch beside its
+//! consumer, set and reset by two taps.
 
 use crate::chain::{self, Chain};
 use crate::ctl::{self, Ctl};
@@ -60,7 +61,6 @@ pub struct Cpu {
     pub dp: Dp,
     pub ctl: Ctl,
     pub tchain: Chain,
-    pub wchain: Chain,
     /// Tick at which period 0 starts.
     pub origin: i64,
     pub g0: i64,
@@ -390,7 +390,6 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
     p.sink("tabTok", (xt - 2, yt), N);
     // ---- Starter and timing chains.
     let tchain = chain::lay(&mut p.g, 134, 88 + dy, 7, PERIOD as usize);
-    let wchain = chain::lay(&mut p.g, 134, 104 + dy, 7, PERIOD as usize);
     let (sx, sy) = (126, 84 + dy);
     // Starter, fixed cells: K constant; A emits one & !lat; B latches the
     // pulse through a U-turn below it. The pulse is high at ticks 2 and 3.
@@ -403,22 +402,7 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
     p.drive("pulse", (sx + 1, sy), N);
     p.sink("pulse", tchain.inject, N);
     let w_inj = p.timed_auto("pulse", End::Pin(tchain.inject, N), 4) as i64;
-    let wsr = p.node(
-        (wchain.inject.0 - 4, wchain.inject.1 - 2),
-        'R',
-        &["pulse", "wReset", "wl"],
-        &["wl", "wseg"],
-        |v| {
-            let o = v[0] || (v[2] && !v[1]);
-            vec![o, o]
-        },
-    );
-    p.timed("wl", End::Node(wsr), 1);
-    let w_p2 = p.timed_auto("pulse", End::Node(wsr), 4) as i64;
-    p.sink("wseg", wchain.inject, N);
-    let w_ws = p.timed_auto("wseg", End::Pin(wchain.inject, N), 2) as i64;
     let origin = 3 + w_inj;
-    let origin_w = 4 + w_p2 + w_ws;
     // ---- UART receiver, in the free corner below the chains' east end,
     // where the SIDE field leaves the ROM; only its Y stream crosses to the
     // datapath.
@@ -488,16 +472,40 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
         used: HashSet::new(),
         min_slack: 8,
     };
-    let off_t = 0;
-    let off_w = origin - origin_w;
     let mut taps = Vec::new();
+    let mut nwin = 0;
     let mut tap = |p: &mut Pnr, tp: &mut Tapper, kind: Kind, net: &str, sinks: &[(End, i64)]| {
-        let (ch, off) = match kind {
-            Kind::Token => (&tchain, off_t),
-            Kind::Window => (&wchain, off_w),
-        };
-        let (j, w) = tp.tap(p, ch, net, sinks, off);
-        taps.push((net.to_string(), j, w));
+        match kind {
+            Kind::Token => {
+                let (j, w) = tp.tap(p, &tchain, net, sinks, 0);
+                taps.push((net.to_string(), j, w));
+            }
+            Kind::Window => {
+                // A set/reset latch beside the consumer holds the window: set
+                // at its start, reset 128 ticks later.
+                assert_eq!(sinks.len(), 1, "one consumer per window");
+                let (end, tau) = sinks[0];
+                // Datapath windows: in a row east of the datapath, clear of
+                // its wiring; others beside their consumer.
+                let c = p.end_pos(end);
+                let q = if c.0 < 120 {
+                    nwin += 1;
+                    (136 + 4 * nwin, 101 + dy)
+                } else {
+                    p.free_near(c)
+                };
+                let (set, rst) = (format!("{net}_s"), format!("{net}_r"));
+                let sr = p.node(q, 'v', &[&set, &rst, net], &[net], |v| {
+                    vec![v[0] || (v[2] && !v[1])]
+                });
+                p.timed(net, End::Node(sr), 1);
+                let w = p.timed_auto(net, end, 2) as i64;
+                for (n, t) in [(set, tau - w - 1), (rst, tau + 127 - w)] {
+                    let (j, w) = tp.tap(p, &tchain, &n, &[(End::Node(sr), t)], 0);
+                    taps.push((n, j, w));
+                }
+            }
+        }
     };
     let gpc = dp.gpc_n;
     tap(
@@ -723,26 +731,6 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
         p.bound(n, 40);
     }
 
-    // W chain start: reset 128 ticks after the start pulse reached the latch.
-    // The token first passes chain position j at origin + j, so this tap is
-    // timed in absolute ticks: offset by -origin.
-    let reset_at = 2 + w_p2 + 128 - origin;
-    tap(
-        &mut p,
-        &mut tp,
-        Kind::Token,
-        "wReset",
-        &[(End::Node(wsr), reset_at)],
-    );
-    {
-        let (_, j, w) = taps.last().unwrap();
-        assert_eq!(
-            *j as i64 + *w as i64,
-            reset_at,
-            "the W chain reset must come in the first pass"
-        );
-    }
-
     // Host data into the Y OR: bit j must leave the pin at host_y0 + 2j.
     let w_host = p.timed_auto("hostY", End::Node(uc.ho), 4) as i64;
     let host_y0 = tau_yor - w_hy - 1 - w_host;
@@ -776,7 +764,6 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
         dp,
         ctl,
         tchain,
-        wchain,
         origin,
         g0,
         a0,

@@ -239,6 +239,9 @@ impl Uop {
     }
 }
 
+/// Table entry that no input selects.
+const UNREACHED: &str = "-";
+
 /// Source program before address assignment.
 #[derive(Default)]
 pub struct Source {
@@ -258,6 +261,16 @@ impl Source {
     }
     pub fn table(&mut self, name: &str, size: usize, entries: &[(usize, &str)]) {
         let mut v = vec![None; size];
+        for &(i, l) in entries {
+            v[i] = Some(l.to_string());
+        }
+        self.tables.insert(name.into(), (v, size));
+    }
+    /// A table whose missing entries cannot be reached: an earlier dispatch
+    /// on the same field has already halted on them. Their slots stay free
+    /// for other micro-operations.
+    pub fn table_reached(&mut self, name: &str, size: usize, entries: &[(usize, &str)]) {
+        let mut v = vec![Some(UNREACHED.to_string()); size];
         for &(i, l) in entries {
             v[i] = Some(l.to_string());
         }
@@ -370,6 +383,9 @@ pub fn assemble(src: &Source) -> Program {
         let base = next_free_block(&rom, *size);
         table_base.insert(name.clone(), base as u16);
         for (i, e) in entries.iter().enumerate() {
+            if e.as_deref() == Some(UNREACHED) {
+                continue;
+            }
             place(
                 base + i,
                 e.as_deref(),
@@ -790,7 +806,7 @@ pub fn microcode() -> Source {
         u().y(Y::Rdata).to(D).br(Cond::Rvalid, "l_got", "l_wait"),
     );
     s.at("l_got", u().disp_f3("lget_f3"));
-    s.table(
+    s.table_reached(
         "lget_f3",
         8,
         &[(0, "lb"), (1, "lh"), (3, "ldw"), (4, "lbu"), (5, "lhu")],
@@ -855,7 +871,7 @@ pub fn microcode() -> Source {
     );
     s.at("sack2", u().ack().go("next4"));
     s.at("swrite", u().disp_f3("swrite_f3"));
-    s.table(
+    s.table_reached(
         "swrite_f3",
         8,
         &[(0, "sb"), (1, "sh"), (2, "sw"), (3, "sdw")],

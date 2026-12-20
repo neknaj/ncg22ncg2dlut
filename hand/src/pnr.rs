@@ -282,6 +282,27 @@ impl Pnr {
         w
     }
 
+    /// The nearest free cell to `c` with at least three free neighbours.
+    pub fn free_near(&self, c: P) -> P {
+        let free = |q: P| {
+            self.inside(q)
+                && !self.keepout.contains(&q)
+                && !self.g.used(q)
+                && !self.node_at.contains_key(&q)
+        };
+        for r in 1i32..60 {
+            for dx in -r..=r {
+                let dy = r - dx.abs();
+                for q in [(c.0 + dx, c.1 + dy), (c.0 + dx, c.1 - dy)] {
+                    if free(q) && DIRS.iter().filter(|&&d| free(head((q, d)))).count() >= 3 {
+                        return q;
+                    }
+                }
+            }
+        }
+        panic!("no free cell near {c:?}")
+    }
+
     /// Cell of a net's source.
     pub fn src_pos(&self, name: &str) -> P {
         self.src_cell(self.id(name))

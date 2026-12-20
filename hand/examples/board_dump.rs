@@ -29,7 +29,6 @@ fn main() {
         (b.0, b.1, b.2 - b.0 + 1, b.3 - b.1 + 1)
     };
     let tc = bbox(&mut cpu.tchain.path.iter().map(|p| p.0));
-    let wc = bbox(&mut cpu.wchain.path.iter().map(|p| p.0));
     let rom_w = ncg2dlut_hand::ctl::COLS as i32 + 4;
     let rom_h = ncg2dlut_hand::ctl::ROWS as i32 + 10;
     // Blocks under the ROM move with its row count (see cpu::build).
@@ -39,7 +38,6 @@ fn main() {
         ("SEQ", (xr, yr - 20, 52, 13)),
         ("DP", (hx - 12, dy, 78, 36)),
         ("TCHAIN", tc),
-        ("WCHAIN", wc),
         ("TABLE", (120, 118 + sh, 75, 15)),
         ("ICAP", (18, 108 + sh, 16, 4)),
         ("START", (126, 84 + sh, 3, 2)),
@@ -397,7 +395,7 @@ fn regions(
             ys.max().unwrap(),
         )
     };
-    for ch in [&cpu.tchain, &cpu.wchain] {
+    for ch in [&cpu.tchain] {
         let b = bb(&ch.path);
         rect(
             &mut paint,
