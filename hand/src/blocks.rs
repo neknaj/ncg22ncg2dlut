@@ -28,8 +28,8 @@ pub enum Writer {
 /// * result bus in column hx-1 (south), fed into the head.
 /// * an upward lane in column hx-3 (the result going back north) passes untouched.
 ///
-/// The write line enters (hx+LOOP_LEN, y+1) from E and runs west on the control
-/// row to the head. Head: out = write ? result : loop.
+/// The write line enters (hx+LOOP_LEN-1, y+1) from E and runs west on the
+/// control row to the head. Head: out = write ? result : loop.
 ///
 /// Timing: if the loop value entering the head from E at tick t is v(t), the
 /// X chain leaving (hx-2, y) southward at t+3 includes v(t), the Y chain
@@ -84,7 +84,7 @@ pub fn band(g: &mut Grid, hx: i32, y: i32, x_tap: bool, y_tap: bool, writer: Wri
     g.route((hx + RC, cy), N, S);
     if writer == Writer::Result {
         g.route((hx, cy), E, N);
-        for k in 1..=LOOP_LEN {
+        for k in 1..LOOP_LEN {
             g.route((hx + k, cy), E, W);
         }
     }
@@ -129,9 +129,9 @@ mod tests {
             let k = t as i64 - (t0 as i64 - 4);
             let bit = (0..128).contains(&k) && (word >> (k / 2)) & 1 == 1;
             sim.set_input((hx - 1, 0), N, bit);
-            // Write line reaches the head after 66 cells on the control row + 1.
-            let kw = t as i64 - (t0 as i64 - 1 - 66);
-            sim.set_input((hx + LOOP_LEN, 3), E, (0..128).contains(&kw));
+            // Write line reaches the head after 65 cells on the control row + 1.
+            let kw = t as i64 - (t0 as i64 - 1 - 65);
+            sim.set_input((hx + LOOP_LEN - 1, 3), E, (0..128).contains(&kw));
             sim.set_input((hx + YC, 3), W, true);
             sim.step();
             seen.push(sim.out((hx + XC, 3), S));

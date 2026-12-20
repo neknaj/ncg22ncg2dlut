@@ -869,7 +869,12 @@ pub fn shift(x: u64, mode: Shift, d: u32) -> u64 {
         Shift::Sll => rot & !low,
         Shift::Srl => rot & low,
         Shift::Sra => {
-            let sign = if d == 0 { 0 } else { (rot >> (d - 1)) & 1 };
+            // With d = 0 every bit is the sign, as the cells compute it.
+            let sign = if d == 0 {
+                x >> 63
+            } else {
+                (rot >> (d - 1)) & 1
+            };
             (rot & low) | if sign == 1 { !low } else { 0 }
         }
     }
