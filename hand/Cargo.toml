@@ -1,0 +1,9 @@
+[package]
+name = "ncg2dlut-hand"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Hand-placed bit-serial RV64 CPU for the NCG2D LUT grid"
+
+[dependencies]
+ncg22ncg2dlut-core = { path = "../core" }
