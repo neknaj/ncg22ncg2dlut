@@ -606,8 +606,10 @@ pub fn microcode() -> Source {
             .f()
             .br(Cond::Z, "op20", "op_n20"),
     );
-    s.at("op20", u().disp_f3("op20_f3"));
-    s.table("op20_f3", 8, &[(0, "sub")]);
+    // A funct3 with one valid value is tested, not dispatched: a table
+    // would spend seven ROM slots on halts.
+    s.at("op20", u().x(I).sll(49).to(T));
+    s.then(u().x(T).srl(61).f().br(Cond::Z, "sub", "halt"));
     s.at("sub", u().x(A).yr(B).sub().to(B).go("wb"));
     s.at(
         "op_n20",
@@ -624,14 +626,16 @@ pub fn microcode() -> Source {
     s.then(u().x(B).srl(1).yr(T).op(Op::Or).to(B));
     s.then(u().x(R).srl(1).y(Y::Carry63).op(Op::Or).to(R));
     s.then(u().x(D).sll(1).to(D).f().br(Cond::Z, "mdone", "mloop"));
-    s.at("mdone", u().disp_f3("mdone_f3"));
-    s.table("mdone_f3", 8, &[(0, "wb"), (3, "mulhi")]);
+    // funct3 is 0 (MUL) or 3 (MULHU) here: bit 12 tells them apart.
+    s.at("mdone", u().x(I).sll(51).to(T));
+    s.then(u().x(T).srl(63).f().br(Cond::Z, "wb", "mulhi"));
     s.at("mulhi", u().x(R).to(B).go("wb"));
 
     // ---- OP-IMM-32: only ADDIW.
     s.at("opimm32", u().x(I).sll(32).to(T));
-    s.then(u().x(T).sra(52).to(B).disp_f3("opimm32_f3"));
-    s.table("opimm32_f3", 8, &[(0, "addiw")]);
+    s.then(u().x(T).sra(52).to(B));
+    s.then(u().x(I).sll(49).to(T));
+    s.then(u().x(T).srl(61).f().br(Cond::Z, "addiw", "halt"));
     s.at("addiw", u().x(A).yr(B).to(B));
     s.then(u().x(B).sll(32).to(B));
     s.then(u().x(B).sra(32).to(B).go("wb"));
@@ -662,8 +666,8 @@ pub fn microcode() -> Source {
     s.at("link", u().x(Pc).k(4).to(B).go("wbj"));
 
     // ---- JALR.
-    s.at("jalr", u().disp_f3("jalr_f3"));
-    s.table("jalr_f3", 8, &[(0, "jalr0")]);
+    s.at("jalr", u().x(I).sll(49).to(T));
+    s.then(u().x(T).srl(61).f().br(Cond::Z, "jalr0", "halt"));
     s.at("jalr0", u().x(I).sll(32).to(T));
     s.then(u().x(T).sra(52).to(T));
     s.then(u().x(A).yr(T).to(R));
@@ -758,8 +762,10 @@ pub fn microcode() -> Source {
             .f()
             .br(Cond::C, "lmmio", "lread"),
     );
-    s.at("lmmio", u().disp_f3("lmmio_f3"));
-    s.table("lmmio_f3", 8, &[(3, "lduart")]);
+    // funct3 & 3 == 3 (bits 13 and 12 set): -1 after the arithmetic
+    // shift; the load dispatch has already halted on funct3 7.
+    s.at("lmmio", u().x(I).sll(50).to(T));
+    s.then(u().x(T).sra(62).k(1).f().br(Cond::Z, "lduart", "halt"));
     s.at(
         "lduart",
         u().x(R)
@@ -835,8 +841,10 @@ pub fn microcode() -> Source {
             .f()
             .br(Cond::C, "smmio", "swrite"),
     );
-    s.at("smmio", u().disp_f3("smmio_f3"));
-    s.table("smmio_f3", 8, &[(3, "sack")]);
+    // funct3 & 3 == 3 (bits 13 and 12 set): -1 after the arithmetic
+    // shift; the store dispatch has already halted on funct3 7.
+    s.at("smmio", u().x(I).sll(50).to(T));
+    s.then(u().x(T).sra(62).k(1).f().br(Cond::Z, "sack", "halt"));
     s.at(
         "sack",
         u().x(R)

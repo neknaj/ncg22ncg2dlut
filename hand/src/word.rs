@@ -30,7 +30,7 @@ use crate::micro::{Amt, Cond, Dest, Event, Next, Op, Port, Program, Ram, Reg, Sh
 
 pub const BITS: u32 = 61;
 pub const DOWN_BITS: u32 = 46;
-pub const SLOTS: usize = 336;
+pub const SLOTS: usize = 304;
 
 pub const XS: u32 = 0;
 pub const YS: u32 = 7;

@@ -197,7 +197,9 @@ fn par(t: i64, q: P, k: i64) -> i64 {
 }
 
 pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
-    let area = (13, 9, 225, 136);
+    // Everything under the ROM moves up with it as its row count changes.
+    let dy = ctl::ROWS - 42;
+    let area = (13, 9, 225, 136 + dy);
     let mut p = Pnr::new(area);
     // ---- Sequencer and ROM.
     let (xr, yr) = (28, 34);
@@ -207,7 +209,7 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
         p.drive(&down_name(b), (xr + ctl::col(b as i32, 3), ybits), S);
     }
     // ---- Datapath.
-    let (hx, y0) = (52, 88);
+    let (hx, y0) = (52, 88 + dy);
     let dp = dp::build(&mut p, hx, y0);
     let c9 = hx - 2;
     let bb = y0 + 14;
@@ -236,7 +238,7 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
         |v| vec![v[0] && v[1] && v[2]],
     );
     // ---- I capture: latch j holds result bit 14 - j.
-    let (ix, iy) = (18, 108);
+    let (ix, iy) = (18, 108 + dy);
     let mut il = Vec::new();
     let igate = p.node(
         (ix + 15, iy),
@@ -301,7 +303,7 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
         );
     }
     // ---- Word table: 8 rows of 64 cells; rows 0..3 constants, 4..7 boot ROM.
-    let (xt, yt) = (130, 122);
+    let (xt, yt) = (130, 122 + dy);
     let consts = &img.consts;
     for rho in 0..8i32 {
         let y = yt + rho;
@@ -387,9 +389,9 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
     }
     p.sink("tabTok", (xt - 2, yt), N);
     // ---- Starter and timing chains.
-    let tchain = chain::lay(&mut p.g, 134, 88, 7, PERIOD as usize);
-    let wchain = chain::lay(&mut p.g, 134, 104, 7, PERIOD as usize);
-    let (sx, sy) = (126, 84);
+    let tchain = chain::lay(&mut p.g, 134, 88 + dy, 7, PERIOD as usize);
+    let wchain = chain::lay(&mut p.g, 134, 104 + dy, 7, PERIOD as usize);
+    let (sx, sy) = (126, 84 + dy);
     // Starter, fixed cells: K constant; A emits one & !lat; B latches the
     // pulse through a U-turn below it. The pulse is high at ticks 2 and 3.
     p.g.put((sx, sy), E, 0, 'K', |_: In| true);
@@ -420,12 +422,12 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
     // ---- UART receiver, in the free corner below the chains' east end,
     // where the SIDE field leaves the ROM; only its Y stream crosses to the
     // datapath.
-    let uc = uart::place(&mut p, 196, 121, (38, 120));
+    let uc = uart::place(&mut p, 196, 121 + dy, (38, 120 + dy));
     // ---- Host pins.
     let mut host = Vec::new();
-    let rx_pin = (area.2 + 1, 127);
+    let rx_pin = (area.2 + 1, 127 + dy);
     p.drive("urx", rx_pin, W);
-    host.push(("urx".to_string(), (area.2, 127), E));
+    host.push(("urx".to_string(), (area.2, 127 + dy), E));
     p.drive("rv", (60, area.1 - 1), S);
     host.push(("rv".to_string(), (60, area.1), N));
     p.drive("hostY", (area.0 - 1, ar), E);
@@ -613,7 +615,7 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
         "swL",
         &[(
             End::Pin((xr - 1, yr + ctl::ROWS - 1), S),
-            t0 + 23 + w_fl + 41,
+            t0 + 23 + w_fl + ctl::ROWS as i64 - 1,
         )],
     );
     tap(
@@ -623,7 +625,7 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
         "swR",
         &[(
             End::Pin((xr + ctl::COLS, yr + ctl::ROWS - 1), S),
-            t0 + 23 + w_fr + 41,
+            t0 + 23 + w_fr + ctl::ROWS as i64 - 1,
         )],
     );
     let vc: Vec<(End, i64)> = ctl

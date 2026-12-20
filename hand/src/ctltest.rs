@@ -80,8 +80,8 @@ impl Harness {
         let pulse = |name: &str, m: i64| -> i64 {
             match name {
                 "fs0" => t0(m),
-                "swL" => t0(m) + 23 + w_fl + 41,
-                "swR" => t0(m) + 23 + w_fr + 41,
+                "swL" => t0(m) + 23 + w_fl + ROWS as i64 - 1,
+                "swR" => t0(m) + 23 + w_fr + ROWS as i64 - 1,
                 "vcap" => t0(m) + 20,
                 "tcap" => start(m) + 850,
                 _ => unreachable!(),

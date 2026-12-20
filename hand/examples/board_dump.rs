@@ -32,15 +32,17 @@ fn main() {
     let wc = bbox(&mut cpu.wchain.path.iter().map(|p| p.0));
     let rom_w = ncg2dlut_hand::ctl::COLS as i32 + 4;
     let rom_h = ncg2dlut_hand::ctl::ROWS as i32 + 10;
+    // Blocks under the ROM move with its row count (see cpu::build).
+    let sh = ncg2dlut_hand::ctl::ROWS - 42;
     let tiles: Vec<(&str, (i32, i32, i32, i32))> = vec![
         ("ROM", (xr - 2, yr - 5, rom_w, rom_h)),
         ("SEQ", (xr, yr - 20, 52, 13)),
         ("DP", (hx - 12, dy, 78, 36)),
         ("TCHAIN", tc),
         ("WCHAIN", wc),
-        ("TABLE", (120, 118, 75, 15)),
-        ("ICAP", (18, 108, 16, 4)),
-        ("START", (126, 84, 3, 2)),
+        ("TABLE", (120, 118 + sh, 75, 15)),
+        ("ICAP", (18, 108 + sh, 16, 4)),
+        ("START", (126, 84 + sh, 3, 2)),
     ];
     let inside = |x: i32, y: i32| {
         tiles
@@ -382,8 +384,9 @@ fn regions(
         a.1 - xg.1 - 2,
         id_block(5),
     );
-    rect(&mut paint, 16, 105, 20, 8, id_block(8));
-    rect(&mut paint, 118, 116, 78, 19, id_block(9));
+    let sh = ncg2dlut_hand::ctl::ROWS - 42;
+    rect(&mut paint, 16, 105 + sh, 20, 8, id_block(8));
+    rect(&mut paint, 118, 116 + sh, 78, 19, id_block(9));
     let bb = |path: &[((i32, i32), u8, u8)]| {
         let xs = path.iter().map(|p| p.0.0);
         let ys = path.iter().map(|p| p.0.1);
@@ -405,7 +408,7 @@ fn regions(
             id_block(10),
         );
     }
-    rect(&mut paint, 125, 83, 5, 3, id_block(11));
+    rect(&mut paint, 125, 83 + sh, 5, 3, id_block(11));
     let mut json = String::from("[");
     for (k, ((n, d, c), _)) in groups.iter().enumerate() {
         json += &format!(

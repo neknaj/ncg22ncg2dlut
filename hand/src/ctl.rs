@@ -1,9 +1,9 @@
 //! The micro-ROM and the sequencer.
 //!
-//! Address p (0..336): side = p & 1, variant = (p >> 1) & 3, row address
-//! a = p >> 3, held in physical row 41 - a.
+//! Address p (0..SLOTS): side = p & 1, variant = (p >> 1) & 3, row address
+//! a = p >> 3, held in physical row ROWS - 1 - a.
 //!
-//! The ROM array has 42 rows and 4 columns per word bit (one per variant,
+//! The ROM array has ROWS = SLOTS / 8 rows and 4 columns per word bit (one per variant,
 //! interleaved). A cell holds four bits: the south-flowing bitline ORs the
 //! down bit of the side-0 word (wordline from the west) and of the side-1 word
 //! (wordline from the east); the north-flowing bitline does the same for the
@@ -13,7 +13,7 @@
 //! A decoder cell latches wl = (fire & sweep & side_ok) | (echo & !sweep),
 //! the echo coming back from the first array cell of the row. The fire pulse
 //! runs down the decoder column, delayed by 2a in the delay line; the sweep
-//! runs up from the bottom and meets it in row 41 - a, clearing every other
+//! runs up from the bottom and meets it in row ROWS - 1 - a, clearing every other
 //! row on its way.
 //!
 //! Five mux rows under the array pick the variant for each down bit, five
@@ -24,7 +24,7 @@ use crate::grid::{E, In, N, S, W};
 use crate::pnr::{End, NodeId, Pnr};
 use crate::word::{BITS, DOWN_BITS, Image, SLOTS};
 
-pub const ROWS: i32 = 42;
+pub const ROWS: i32 = (SLOTS / 8) as i32;
 pub const UP_BITS: u32 = BITS - DOWN_BITS;
 /// Columns per variant: one per down bit (the up bits share the first ones).
 pub const BITCOLS: i32 = DOWN_BITS as i32;
