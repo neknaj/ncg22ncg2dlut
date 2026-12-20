@@ -161,6 +161,7 @@ mod tests {
         let p = Block {
             inputs: (0..6).map(Wire::Input).collect(),
             outputs: n.outputs.clone(),
+            gates: (0..n.gates.len()).collect(),
             logic: n,
         }
         .place()

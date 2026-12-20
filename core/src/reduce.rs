@@ -52,16 +52,21 @@ impl Partition {
 /// A NOR with a HIGH operand is LOW from reset. A NOR of two LOW operands
 /// must remain clocked: replacing it by HIGH would change tick zero.
 pub fn reduce(net: &Netlist) -> Result<Netlist, Error> {
+    quotient(net, false).map(|(n, _)| n)
+}
+
+/// `reduce`, plus for each reduced gate the smallest source gate it merges.
+pub fn reduce_with_origins(net: &Netlist) -> Result<(Netlist, Vec<usize>), Error> {
     quotient(net, false)
 }
 
 /// Choose a synchronous gate order using actual track allocation.
 /// All outputs (including storage drives) retain their original indices.
 pub fn for_layout(net: &Netlist) -> Result<Netlist, Error> {
-    quotient(net, true)
+    quotient(net, true).map(|(n, _)| n)
 }
 
-fn quotient(net: &Netlist, optimize: bool) -> Result<Netlist, Error> {
+fn quotient(net: &Netlist, optimize: bool) -> Result<(Netlist, Vec<usize>), Error> {
     let n = net.gates.len();
     let mut low = vec![false; n];
     let check = |wire| match wire {
@@ -163,8 +168,13 @@ fn quotient(net: &Netlist, optimize: bool) -> Result<Netlist, Error> {
             })
             .collect(),
     };
+    let origins = || {
+        p.blocks
+            .iter()
+            .map(|b| b.iter().min().copied().unwrap_or(0))
+    };
     if !optimize {
-        return Ok(base);
+        return Ok((base, origins().collect()));
     }
     let mut order: Vec<_> = (0..base.gates.len()).collect();
     order.sort_unstable_by_key(|&i| p.blocks[i].iter().min().copied());
@@ -220,11 +230,12 @@ fn quotient(net: &Netlist, optimize: bool) -> Result<Netlist, Error> {
         };
         let s = cost(&alt);
         if s < score {
-            best = Some(alt);
+            let from: Vec<_> = origins().collect();
+            best = Some((alt, order.iter().map(|&i| from[i]).collect()));
             score = s;
         }
     }
-    Ok(best.unwrap_or(base))
+    Ok(best.unwrap_or_else(|| (base, origins().collect())))
 }
 
 /// Share identical NORs and prune unreachable gates in topological functions.

@@ -3,7 +3,13 @@
 //! `board.cells` holds one byte per cell, row-major: the number of directions
 //! the LUT can drive HIGH (0..=4), plus 8 if the cell lies inside a tile.
 //! `board.json` lists the dimensions and each tile rectangle.
-use ncg22ncg2dlut_core::feed::planar::board::{Board, Tile};
+//! `tiles.src` gives, per tile, the source gates (indices in the lowered
+//! machine) that it computes, or for register tiles, that drive it.
+use ncg22ncg2dlut_core::{
+    Wire,
+    feed::planar::board::{Board, Tile},
+    split::Block,
+};
 use std::{fmt::Write as _, fs, path::PathBuf};
 
 /// Directions that some input combination drives HIGH.
@@ -54,4 +60,36 @@ pub fn board(dir: &PathBuf, b: &Board, tiles: &[Tile], logic: usize) -> Result<(
     json += "]}\n";
     fs::write(dir.join("board.cells"), cells).map_err(|e| e.to_string())?;
     fs::write(dir.join("board.json"), json).map_err(|e| e.to_string())
+}
+
+/// One line per tile, in `board.json` order: source gate indices.
+pub fn sources(
+    dir: &std::path::Path,
+    origins: &[usize],
+    blocks: &[Block],
+    tiles: &[Tile],
+    logic: usize,
+) -> Result<(), String> {
+    let mut out = String::new();
+    for (k, t) in tiles.iter().enumerate() {
+        let gates: Vec<usize> = match blocks.get(k).filter(|_| k < logic) {
+            Some(b) => b.gates.clone(),
+            None => t
+                .inputs
+                .iter()
+                .filter_map(|&(_, w)| match w {
+                    Wire::Gate(i) => Some(i),
+                    _ => None,
+                })
+                .collect(),
+        };
+        let line: Vec<String> = gates
+            .iter()
+            .filter_map(|&g| origins.get(g))
+            .map(usize::to_string)
+            .collect();
+        out += &line.join(" ");
+        out.push('\n');
+    }
+    fs::write(dir.join("tiles.src"), out).map_err(|e| e.to_string())
 }

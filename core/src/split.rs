@@ -8,6 +8,8 @@ pub struct Block {
     pub inputs: Vec<Wire>,
     pub outputs: Vec<Wire>,
     pub logic: Netlist,
+    /// Net gate index of each local gate.
+    pub gates: Vec<usize>,
 }
 pub struct Split {
     pub blocks: Vec<Block>,
@@ -167,6 +169,7 @@ impl Split {
                 },
                 inputs,
                 outputs,
+                gates: ids.to_vec(),
             });
         }
         Some(Self {

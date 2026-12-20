@@ -4,7 +4,8 @@
 #   scripts/bench.sh [-m NOTE] [--view] [-- EXTRA CLI ARGS]
 #
 # --view also writes target/bench/board.html (board image, tile rectangles,
-# row/column use) and prints how the area splits into tiles, wires and empty.
+# row/column use) and prints how the area splits into tiles, wires and empty,
+# and target/bench/regions.{svg,html}: which CPU unit each region computes.
 #
 # Main metric: board area (W x H) of the CPU without RAM, empty cells
 # included. Goal: 100,000. Results append to .bench/history.tsv.
@@ -34,7 +35,7 @@ sed -e "s#\"\(\.\./\)*circuitgame2/run_baremetal_rust_ncg2_cpu/#\"$cpu/#" \
     examples/uart/profiles.toml > "$prof"
 
 profile=${CARGO_PROFILE:-fast-release}
-cargo build --profile "$profile" --locked --quiet --bin ncg22ncg2dlut
+cargo build --profile "$profile" --locked --quiet --bin ncg22ncg2dlut ${view:+--example provenance}
 export NCG_BLOCK_CACHE=${NCG_BLOCK_CACHE-target/block-cache}
 out=target/bench/last.out err=target/bench/last.err
 if [[ -n $view ]]; then export NCG_BOARD_DUMP=target/bench/board; else unset NCG_BOARD_DUMP; fi
@@ -71,5 +72,8 @@ printf 'board %sx%s area=%s (goal %s, x%.1f to go)  period=%s  wall=%.1fs cache=
 echo "  vs prev: $(delta "$area" "$prev")   vs best: $(delta "$area" "$best")   ($hist)"
 if [[ -n $view ]]; then
   python3 scripts/board_view.py target/bench/board target/bench/board.html
+  "./target/$profile/examples/provenance" "$prof" release >target/bench/board/units.tsv
+  python3 scripts/region_view.py target/bench/board target/bench/regions.svg target/bench/regions.html
   echo "  open: $PWD/target/bench/board.html"
+  echo "        $PWD/target/bench/regions.html"
 fi

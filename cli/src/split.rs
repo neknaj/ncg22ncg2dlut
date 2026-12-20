@@ -168,7 +168,7 @@ pub fn run(
     max_control: Option<usize>,
 ) -> Result<(), String> {
     let mut tiles = Vec::new();
-    let mut net = reduce::reduce(&m.net).map_err(|e| format!("{e:?}"))?;
+    let (mut net, origins) = reduce::reduce_with_origins(&m.net).map_err(|e| format!("{e:?}"))?;
     let control = max_control.map_or_else(Vec::new, |max| boundary(m, &mut net, max));
     let split = match limit {
         Some(n) => Split::new(&net, n).ok_or("invalid block size or graph")?,
@@ -528,6 +528,7 @@ pub fn run(
         println!("{summary}");
         if let Some(d) = crate::dump::target() {
             crate::dump::board(&d, &b, &tiles, logic)?;
+            crate::dump::sources(&d, &origins, &split.blocks, &tiles, logic)?;
         }
         // Optimization-05: count a direction when some LUT row drives it HIGH.
         let degree = crate::dump::degree;
