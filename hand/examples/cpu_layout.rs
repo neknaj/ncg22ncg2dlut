@@ -14,11 +14,7 @@ fn main() {
         y1 - y0 + 1,
         (x1 - x0 + 1) * (y1 - y0 + 1)
     );
-    std::fs::write(
-        "target/cpu_view.txt",
-        cpu.p.debug_view(),
-    )
-    .unwrap();
+    std::fs::write("target/cpu_view.txt", cpu.p.debug_view()).unwrap();
     for t in &cpu.taps {
         println!("{t:?}");
     }
