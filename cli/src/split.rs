@@ -434,13 +434,11 @@ pub fn run(
             tiles.len() - logic
         );
         println!("{summary}");
+        if let Some(d) = crate::dump::target() {
+            crate::dump::board(&d, &b, &tiles, logic)?;
+        }
         // Optimization-05: count a direction when some LUT row drives it HIGH.
-        let degree = |lut: u64| {
-            let v = lut | lut >> 32;
-            let v = v | v >> 16;
-            let v = v | v >> 8;
-            ((v | v >> 4) & 15).count_ones() as usize
-        };
+        let degree = crate::dump::degree;
         let mut outside = [0usize; 5];
         let mut inside = [0usize; 5];
         let mut transit = 0;

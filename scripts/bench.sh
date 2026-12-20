@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # One PDCA step: build, place the UART CPU, record metrics, compare.
 #
-#   scripts/bench.sh [-m NOTE] [-- EXTRA CLI ARGS]
+#   scripts/bench.sh [-m NOTE] [--view] [-- EXTRA CLI ARGS]
+#
+# --view also writes target/bench/board.html (board image, tile rectangles,
+# row/column use) and prints how the area splits into tiles, wires and empty.
 #
 # Main metric: board area (W x H) of the CPU without RAM, empty cells
 # included. Goal: 100,000. Results append to .bench/history.tsv.
@@ -10,10 +13,11 @@
 #      (default target/block-cache; set empty to disable).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-note=""
+note="" view=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     -m) note=$2; shift 2 ;;
+    --view) view=1; shift ;;
     --) shift; break ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -31,6 +35,7 @@ sed -e "s#\"\(\.\./\)*circuitgame2/run_baremetal_rust_ncg2_cpu/#\"$cpu/#" \
 cargo build --release --locked --quiet --bin ncg22ncg2dlut
 export NCG_BLOCK_CACHE=${NCG_BLOCK_CACHE-target/block-cache}
 out=target/bench/last.out err=target/bench/last.err
+if [[ -n $view ]]; then export NCG_BOARD_DUMP=target/bench/board; else unset NCG_BOARD_DUMP; fi
 start=$(date +%s.%N)
 if ! ./target/release/ncg22ncg2dlut --profile release --system \
     --join "${COLUMNS_JOIN:-16}" --split "${SPLIT:-128}" "$@" "$prof" >"$out" 2>"$err"; then
@@ -62,3 +67,7 @@ delta() { [[ -n $2 ]] && awk -v a="$1" -v b="$2" 'BEGIN{printf "%+.2f%%", (a-b)*
 printf 'board %sx%s area=%s (goal %s, x%.1f to go)  period=%s  wall=%.1fs cache=%s\n' \
   "$bw" "$bh" "$area" "$GOAL" "$(echo "$area / $GOAL" | bc -l)" "$period" "$wall" "$hits"
 echo "  vs prev: $(delta "$area" "$prev")   vs best: $(delta "$area" "$best")   ($hist)"
+if [[ -n $view ]]; then
+  python3 scripts/board_view.py target/bench/board target/bench/board.html
+  echo "  open: $PWD/target/bench/board.html"
+fi
