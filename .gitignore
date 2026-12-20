@@ -1,2 +1,6 @@
 /target/
 *.ncg2dlut
+
+# instant-grep index
+.ig/
+/.bench/

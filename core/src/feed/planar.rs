@@ -14,6 +14,7 @@ pub use ports::{Constraint, Constraints, Port, Side};
 mod seam;
 mod search;
 mod shorten;
+mod snapshot;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Strategy {

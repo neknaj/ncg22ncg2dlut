@@ -146,61 +146,43 @@ pub fn run(
     if let Some(d) = dir {
         fs::create_dir(d).map_err(|e| e.to_string())?;
     }
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(6);
-    for (batch, blocks) in split.blocks.chunks(workers).enumerate() {
-        let layouts = if workers == 1 || cfg!(target_family = "wasm") {
-            blocks.iter().map(|b| b.place()).collect::<Vec<_>>()
-        } else {
-            std::thread::scope(|scope| {
-                let jobs: Vec<_> = blocks
-                    .iter()
-                    .map(|b| scope.spawn(move || b.place()))
-                    .collect();
-                jobs.into_iter()
-                    .map(|job| job.join().expect("placement worker"))
-                    .collect::<Vec<_>>()
-            })
+    let layouts = crate::cache::place_all(&split.blocks);
+    for (i, (b, placed)) in split.blocks.iter().zip(layouts).enumerate() {
+        let Some(p) = placed else {
+            missing += 1;
+            continue;
         };
-        for (offset, (b, placed)) in blocks.iter().zip(layouts).enumerate() {
-            let i = batch * workers + offset;
-            let Some(p) = placed else {
-                missing += 1;
-                continue;
-            };
-            if !verify(&b.logic, &p) {
-                return Err(format!("block {i} failed LUT check"));
+        if !verify(&b.logic, &p) {
+            return Err(format!("block {i} failed LUT check"));
+        }
+        let start = b
+            .inputs
+            .iter()
+            .map(|&w| match w {
+                ncg22ncg2dlut_core::Wire::Gate(j) if !feedback[j] => arrival[j],
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        for &w in &b.outputs {
+            if let ncg22ncg2dlut_core::Wire::Gate(j) = w {
+                arrival[j] = start + p.ticks;
             }
-            let start = b
-                .inputs
-                .iter()
-                .map(|&w| match w {
-                    ncg22ncg2dlut_core::Wire::Gate(j) if !feedback[j] => arrival[j],
-                    _ => 0,
-                })
-                .max()
-                .unwrap_or(0);
-            for &w in &b.outputs {
-                if let ncg22ncg2dlut_core::Wire::Gate(j) = w {
-                    arrival[j] = start + p.ticks;
-                }
-            }
-            total += u64::from(p.width) * u64::from(p.height);
-            logic += p.logic.len();
-            pins += p.inputs.len();
-            if dir.is_some() {
-                meta += &format!(
-                    "block {i} ticks {} in {:?} {:?} out {:?} {:?}\n",
-                    p.ticks, b.inputs, p.inputs, b.outputs, p.outputs
-                );
-                write(format!("block-{i}.ncg2dlut"), p.width, p.height, &|x, y| {
-                    p.luts[(y * p.width + x) as usize]
-                })?;
-            }
-            if join.is_some() {
-                tiles.push(Tile::logic(p, &b.inputs, &b.outputs));
-            }
+        }
+        total += u64::from(p.width) * u64::from(p.height);
+        logic += p.logic.len();
+        pins += p.inputs.len();
+        if dir.is_some() {
+            meta += &format!(
+                "block {i} ticks {} in {:?} {:?} out {:?} {:?}\n",
+                p.ticks, b.inputs, p.inputs, b.outputs, p.outputs
+            );
+            write(format!("block-{i}.ncg2dlut"), p.width, p.height, &|x, y| {
+                p.luts[(y * p.width + x) as usize]
+            })?;
+        }
+        if join.is_some() {
+            tiles.push(Tile::logic(p, &b.inputs, &b.outputs));
         }
     }
     let logic_ticks = arrival.iter().copied().max().unwrap_or(0);

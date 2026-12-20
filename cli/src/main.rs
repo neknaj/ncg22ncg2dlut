@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod cache;
 mod history;
 mod source;
 mod split;
