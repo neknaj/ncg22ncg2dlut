@@ -19,6 +19,9 @@ pub struct Outcome {
     pub commits: Vec<u64>,
     pub halted: bool,
     pub ram: RamPort,
+    /// Start tick and samples of each 8N1 transmission.
+    pub frames: Vec<(i64, [bool; 160])>,
+    pub ticks: u64,
 }
 
 /// Run `program` (booted through the UART) for at most `max_steps` micro-
@@ -30,6 +33,18 @@ pub fn run(
     latency: u32,
     max_steps: u64,
 ) -> Result<Outcome, String> {
+    run_with_input(cpu, img, program, latency, max_steps, &[])
+}
+
+/// Append one UART word per input byte after the boot image.
+pub fn run_with_input(
+    cpu: &Cpu,
+    img: &Image,
+    program: &[u32],
+    latency: u32,
+    max_steps: u64,
+    input: &[u8],
+) -> Result<Outcome, String> {
     let words = crate::asm::words(program);
     let rom = crate::asm::uart_boot();
     let mut m = Machine::new(img, rom);
@@ -40,19 +55,21 @@ pub fn run(
     // after random idle gaps, changing the line on ticks of the sampled
     // parity.
     let mut to_send = boot_words(&words);
+    to_send.extend(input.iter().copied().map(u64::from));
     let mut host = Host::new();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ u64::from(latency));
     let line_par = (cpu.origin + cpu.rx_off).rem_euclid(2);
     let even = move |t: i64| t + (t - line_par).rem_euclid(2);
 
     let (x0, y0, x1, y1) = cpu.p.area;
-    let mut sim = Sim::new(
+    let sim = Sim::new(
         &cpu.p.g,
         x0,
         y0,
         (x1 - x0 + 1) as usize,
         (y1 - y0 + 1) as usize,
     );
+    let mut sim = crate::grid::events::Events::new(sim);
     let (xr, yr) = (cpu.ctl.xr, cpu.ctl.yr);
     let ybits = yr + ROWS + 4;
     let (hx, by0) = cpu.reg_tap;
@@ -91,7 +108,10 @@ pub fn run(
     let err_c = flag(cpu.uart.e, "uerr");
     let mut sample = true;
 
+    let mut tx = crate::uart_tx::transmitter();
     let mut out = Outcome {
+        frames: Vec::new(),
+        ticks: 0,
         periods: 0,
         commits: Vec::new(),
         halted: false,
@@ -136,7 +156,20 @@ pub fn run(
                 let side = field(fields, SIDE, 3);
                 match side {
                     1 => hw_port.request(Ram::ReadMem, addr, data),
-                    2 => hw_port.request(Ram::WriteMem, addr, data),
+                    2 => {
+                        if addr == crate::iss::UART_TX {
+                            // The bus adapter holds the byte on the peripheral pins.
+                            // TX has no feedback to the CPU and is idle between writes.
+                            if let Some((last, _)) = out.frames.last()
+                                && t + 2 - *last < 162
+                            {
+                                return Err("overlapping UART frames".into());
+                            }
+                            out.frames
+                                .push((t + 2, crate::uart_tx::frame(&mut tx, data as u8)));
+                        }
+                        hw_port.request(Ram::WriteMem, addr, data)
+                    }
                     3 => hw_port.request(Ram::ReadReg, addr, data),
                     4 => hw_port.request(Ram::WriteReg, addr, data),
                     _ => {}
@@ -311,6 +344,15 @@ pub fn run(
     }
     let _ = Reg::A;
     let _ = m_port.regs;
+    out.ticks = t as u64;
+    if !out
+        .frames
+        .iter()
+        .map(|(_, f)| crate::uart_tx::decode(f))
+        .eq(m_port.tx_bytes())
+    {
+        return Err("UART output differs".into());
+    }
     out.ram = hw_port;
     if out.halted {
         let sorted = |r: &RamPort| {

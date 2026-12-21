@@ -15,3 +15,26 @@ fn cpu_boots_and_runs_in_cells() {
     assert!(o.halted, "program did not halt");
     assert_eq!(o.ram.mem.read(0x10020), 42);
 }
+
+#[test]
+#[ignore = "routes the whole CPU; run with --ignored --release"]
+fn tx_frames_from_cpu_pins() {
+    let img = encode(&assemble(&microcode()));
+    let cpu = ncg2dlut_hand::cpu::build(&img, &uart_boot());
+    let app = [
+        lui(6, 0x200),
+        addi(5, 0, 0x141),
+        sd(5, 6, 24),
+        sd(0, 6, 24),
+        0,
+    ];
+    let out = ncg2dlut_hand::cputest::run(&cpu, &img, &app, 2, 10000).unwrap();
+    assert!(out.halted);
+    let decoded: Vec<_> = out
+        .frames
+        .iter()
+        .map(|(_, frame)| ncg2dlut_hand::uart_tx::decode(frame))
+        .collect();
+    assert_eq!(decoded, b"A\0");
+    assert_eq!(out.ram.mem.read(0x200018), 0);
+}

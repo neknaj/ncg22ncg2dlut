@@ -4,6 +4,8 @@ Neknaj Circuit Game 2 to Neknaj Circuit Game 2D LUT
 
 [NCG2](https://github.com/neknaj/circuitgame2) のソースを [NCG2DLUT](https://github.com/neknaj/ncg2dlut_spec) 形式 0.1.0 に変換する。core は no_std + alloc で、CLI がファイル入出力と NCG2 公式コンパイラとの接続を担当する。RV64 CPU を使った結合試験の条件は [CPU.md](CPU.md) に記した。
 
+[hand-cpu の実行手順](hand/README.md)にはイベント駆動シミュレータ、UART 送信回路、前置記法の処理系の実行例、Lean と Verus の検証範囲を記した。
+
 ## 順序回路の区画配置
 
 ```sh

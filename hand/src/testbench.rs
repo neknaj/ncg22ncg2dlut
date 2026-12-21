@@ -17,6 +17,12 @@ pub struct RamPort {
 }
 
 impl RamPort {
+    pub fn tx_bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        self.log.iter().filter_map(|&(kind, addr, data)| {
+            matches!((kind, addr), (Ram::WriteMem, iss::UART_TX)).then_some(data as u8)
+        })
+    }
+
     pub fn new(latency: u32) -> Self {
         Self {
             mem: IssRam::default(),
@@ -38,6 +44,7 @@ impl Port for RamPort {
             Ram::ReadReg => self
                 .pending
                 .push_back((self.latency, self.regs[(address & 31) as usize])),
+            Ram::WriteMem if address == iss::UART_TX => {}
             Ram::WriteMem => self.mem.write(address, data),
             Ram::WriteReg => {
                 assert_ne!(address & 31, 0, "x0 write reached the register file");
@@ -183,13 +190,27 @@ pub struct Run {
 /// Boot `program` through the UART on both the engine and the ISS and
 /// compare every retirement and the final state.
 pub fn differential(img: &Image, program: &[u32], latency: u32, max_steps: u64) -> Run {
+    differential_with_input(img, program, latency, max_steps, &[])
+}
+
+pub fn differential_with_input(
+    img: &Image,
+    program: &[u32],
+    latency: u32,
+    max_steps: u64,
+    input: &[u8],
+) -> Run {
     let words = crate::asm::words(program);
     let rom = crate::asm::uart_boot();
     let mut iss = Iss::new(rom);
     let mut iss_uart = QueueUart {
-        words: boot_words(&words),
+        words: boot_words(&words)
+            .into_iter()
+            .chain(input.iter().copied().map(u64::from))
+            .collect(),
         ..Default::default()
     };
+    let mut tx = Vec::new();
     let mut eng = Machine::new(img, rom);
     let mut uart = iss_uart.clone();
     let mut port = RamPort::new(latency);
@@ -203,12 +224,17 @@ pub fn differential(img: &Image, program: &[u32], latency: u32, max_steps: u64) 
             Some(Event::Commit { pc }) => {
                 let s = iss.step(&mut iss_uart);
                 match s {
-                    Step::Retired(r) => assert_eq!(
-                        pc,
-                        r.pc,
-                        "retired PC differs after {:?}",
-                        run.commits.last()
-                    ),
+                    Step::Retired(r) => {
+                        if let Some((iss::UART_TX, data)) = r.memory {
+                            tx.push(data as u8);
+                        }
+                        assert_eq!(
+                            pc,
+                            r.pc,
+                            "retired PC differs after {:?}",
+                            run.commits.last()
+                        )
+                    }
                     Step::Stopped { pc: p } => {
                         panic!("ISS stopped at {p:#x}, engine retired {pc:#x}")
                     }
@@ -238,7 +264,7 @@ pub fn differential(img: &Image, program: &[u32], latency: u32, max_steps: u64) 
         a.sort();
         b.sort();
         assert_eq!(a, b, "RAM contents");
-        let _ = iss::ram_mapped(0);
+        assert_eq!(tx, port.tx_bytes().collect::<Vec<_>>(), "UART TX writes");
     }
     run
 }

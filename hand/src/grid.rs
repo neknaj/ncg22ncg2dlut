@@ -4,6 +4,7 @@
 //! it) and drives one bit toward each neighbour on the next tick. Directions
 //! are the bits N = 1 (y - 1), E = 2 (x + 1), S = 4 (y + 1), W = 8 (x - 1).
 
+pub(crate) mod events;
 use std::collections::HashMap;
 
 pub const N: u8 = 1;

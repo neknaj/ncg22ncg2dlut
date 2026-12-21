@@ -397,10 +397,18 @@ pub fn assemble(src: &Source) -> Program {
         }
     }
     // Branch pairs, in program order.
+    // Share a branch pair across operations testing different conditions.
+    // Only the ordered destinations affect the two ROM slots.
+    let mut shared_pairs = HashMap::new();
     let mut pair_base: HashMap<usize, u16> = HashMap::new();
     for k in 0..n {
         if let Flow::Branch(_, t, f) = &ops[k].1.flow {
+            if let Some(&prev) = shared_pairs.get(&(t, f)) {
+                pair_base.insert(k, prev);
+                continue;
+            }
             let base = next_free_block(&rom, 2);
+            shared_pairs.insert((t, f), base as u16);
             place(
                 base,
                 Some(f),
@@ -866,9 +874,13 @@ pub fn microcode() -> Source {
         u().x(R)
             .k(crate::iss::UART_ACK)
             .op(Op::Xor)
+            .to(T)
             .f()
-            .br(Cond::Z, "sack2", "halt"),
+            .br(Cond::Z, "sack2", "stx"),
     );
+    // SD-only. R xor ACK must equal 8. Reuse the existing constant 4.
+    s.at("stx", u().x(T).k(4).sub().to(T));
+    s.then(u().x(T).k(4).sub().f().br(Cond::Z, "sdw", "halt"));
     s.at("sack2", u().ack().go("next4"));
     s.at("swrite", u().disp_f3("swrite_f3"));
     s.table_reached(

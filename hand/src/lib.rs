@@ -14,4 +14,5 @@ pub mod micro;
 pub mod pnr;
 pub mod testbench;
 pub mod uart;
+pub mod uart_tx;
 pub mod word;

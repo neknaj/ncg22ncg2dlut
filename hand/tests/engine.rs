@@ -39,3 +39,25 @@ fn random_programs_match_iss() {
     }
     println!("retired {retired}");
 }
+
+#[test]
+fn only_full_word_store_reaches_tx() {
+    let img = encode(&assemble(&microcode()));
+    for op in [
+        sd(5, 6, 24),
+        store(0, 5, 6, 24),
+        store(1, 5, 6, 24),
+        store(2, 5, 6, 24),
+        sd(5, 6, 25),
+        sd(5, 6, 32),
+        ld(5, 6, 24),
+    ] {
+        let app = [addi(5, 0, 0x141), lui(6, 0x200), op, 0];
+        let run = differential(&img, &app, 2, 10000);
+        assert!(run.halted);
+        assert_eq!(
+            run.commits.last().copied(),
+            Some(if op == sd(5, 6, 24) { 0x10008 } else { 0x10004 })
+        );
+    }
+}

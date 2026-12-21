@@ -10,6 +10,7 @@ use std::collections::HashMap;
 pub const ROM_WORDS: usize = 16;
 pub const UART_STATUS: u64 = 0x20_0000;
 pub const UART_DATA: u64 = 0x20_0008;
+pub const UART_TX: u64 = 0x20_0018;
 pub const UART_ACK: u64 = 0x20_0010;
 
 /// Word-addressed RAM shared by fetch and data, zero when never written.
@@ -268,6 +269,7 @@ impl Iss {
                 let a = rs1.wrapping_add(imm_s);
                 match f3 {
                     3 if a & 7 == 0 && ram_mapped(a) => r.memory = Some((a, rs2)),
+                    3 if a == UART_TX => r.memory = Some((a, rs2)),
                     3 if a == UART_ACK => r.ack = true,
                     0..=2 if a & ((1 << f3) - 1) == 0 && ram_mapped(a) => {
                         let bits = 8u32 << f3;
