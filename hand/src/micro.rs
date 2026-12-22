@@ -505,7 +505,8 @@ pub fn microcode() -> Source {
         "f_ram2",
         u().x(Pc).sll(62).f().br(Cond::Z, "f_ram3", "halt"),
     );
-    s.at("f_ram3", u().x(Pc).ram(Ram::ReadMem));
+    // The memory sees offsets: T = PC - C_RAM0 from the range check.
+    s.at("f_ram3", u().x(T).ram(Ram::ReadMem));
     s.at(
         "f_wait",
         u().y(Y::Rdata).to(D).br(Cond::Rvalid, "f_half", "f_wait"),
@@ -547,12 +548,15 @@ pub fn microcode() -> Source {
     // ---- epilogues. B holds the value for rd.
     s.at("wb", u().x(I).sll(52).to(T));
     s.then(u().x(T).srl(59).to(T).f().br(Cond::Z, "next4", "wb2"));
-    s.at("wb2", u().x(T).ram(Ram::WriteReg));
+    // Writes wait for the memory's acknowledgement before the next request.
+    s.at("wb2", u().x(T).ram(Ram::WriteReg).go("wa4"));
+    s.at("wa4", u().br(Cond::Rvalid, "next4", "wa4"));
     s.at("next4", u().x(Pc).k(4).to(Pc).commit().go("fetch"));
     // Link in B, target in R.
     s.at("wbj", u().x(I).sll(52).to(T));
     s.then(u().x(T).srl(59).to(T).f().br(Cond::Z, "jump", "wbj2"));
-    s.at("wbj2", u().x(T).ram(Ram::WriteReg));
+    s.at("wbj2", u().x(T).ram(Ram::WriteReg).go("waj"));
+    s.at("waj", u().br(Cond::Rvalid, "jump", "waj"));
     s.at("jump", u().x(R).to(Pc).commit().go("fetch"));
     s.at("halt", u().halt());
     s.at("mv_a", u().x(A).to(B).go("wb"));
@@ -776,7 +780,7 @@ pub fn microcode() -> Source {
             .k(C_RAM0_LEN)
             .sub()
             .f()
-            .br(Cond::C, "lchk2", "lread"),
+            .br(Cond::C, "lchk2", "lofs0"),
     );
     s.at("lchk2", u().x(R).k(C_RAM1).sub().to(T));
     s.then(
@@ -784,7 +788,7 @@ pub fn microcode() -> Source {
             .k(C_RAM1_LEN)
             .sub()
             .f()
-            .br(Cond::C, "lmmio", "lread"),
+            .br(Cond::C, "lmmio", "lofs1"),
     );
     // funct3 & 3 == 3 (bits 13 and 12 set): -1 after the arithmetic
     // shift; the load dispatch has already halted on funct3 7.
@@ -808,6 +812,10 @@ pub fn microcode() -> Source {
     );
     s.at("ldstat", u().y(Y::UartStatus).to(B).go("wb"));
     s.at("lddata", u().y(Y::UartData).to(B).go("wb"));
+    // RAM addresses become offsets into one contiguous memory: the first
+    // range from 0, the second after it.
+    s.at("lofs0", u().x(T).to(R).go("lread"));
+    s.at("lofs1", u().x(T).k(C_RAM0_LEN).to(R).go("lread"));
     s.at("lread", u().x(R).ram(Ram::ReadMem));
     s.at(
         "l_wait",
@@ -855,7 +863,7 @@ pub fn microcode() -> Source {
             .k(C_RAM0_LEN)
             .sub()
             .f()
-            .br(Cond::C, "schk2", "swrite"),
+            .br(Cond::C, "schk2", "sofs0"),
     );
     s.at("schk2", u().x(R).k(C_RAM1).sub().to(T));
     s.then(
@@ -863,7 +871,7 @@ pub fn microcode() -> Source {
             .k(C_RAM1_LEN)
             .sub()
             .f()
-            .br(Cond::C, "smmio", "swrite"),
+            .br(Cond::C, "smmio", "sofs1"),
     );
     // funct3 & 3 == 3 (bits 13 and 12 set): -1 after the arithmetic
     // shift; the store dispatch has already halted on funct3 7.
@@ -882,13 +890,15 @@ pub fn microcode() -> Source {
     s.at("stx", u().x(T).k(4).sub().to(T));
     s.then(u().x(T).k(4).sub().f().br(Cond::Z, "sdw", "halt"));
     s.at("sack2", u().ack().go("next4"));
+    s.at("sofs0", u().x(T).to(R).go("swrite"));
+    s.at("sofs1", u().x(T).k(C_RAM0_LEN).to(R).go("swrite"));
     s.at("swrite", u().disp_f3("swrite_f3"));
     s.table_reached(
         "swrite_f3",
         8,
         &[(0, "sb"), (1, "sh"), (2, "sw"), (3, "sdw")],
     );
-    s.at("sdw", u().x(R).ram(Ram::WriteMem).go("next4"));
+    s.at("sdw", u().x(R).ram(Ram::WriteMem).go("wa4"));
     for (name, low) in [("sb", 0xffu64), ("sh", 0xffff), ("sw", 0xffff_ffff)] {
         s.at(name, u().x(R).ram(Ram::ReadMem));
         let wait = format!("{name}_wait");
@@ -900,7 +910,7 @@ pub fn microcode() -> Source {
         s.then(u().x(D).yr(T).not_y().op(Op::And).to(D));
         s.then(u().x(B).k(low).op(Op::And).to(B));
         s.then(u().x(B).by_sh(Shift::Sll).yr(D).op(Op::Or).to(B));
-        s.then(u().x(R).ram(Ram::WriteMem).go("next4"));
+        s.then(u().x(R).ram(Ram::WriteMem).go("wa4"));
     }
     s
 }

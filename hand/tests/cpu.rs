@@ -13,7 +13,8 @@ fn cpu_boots_and_runs_in_cells() {
     let o = ncg2dlut_hand::cputest::run(&cpu, &img, &program, 2, 6000)
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(o.halted, "program did not halt");
-    assert_eq!(o.ram.mem.read(0x10020), 42);
+    // RAM addresses reach the memory as offsets from 0x10000.
+    assert_eq!(o.ram.mem.read(0x20), 42);
 }
 
 #[test]

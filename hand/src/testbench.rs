@@ -6,8 +6,10 @@ use crate::micro::{self, Event, Port, Ram};
 use crate::word::{Image, Machine};
 use std::collections::VecDeque;
 
-/// Word RAM plus register file behind one request port with a fixed latency
-/// (in micro-operations) for reads.
+/// Word RAM plus register file behind one request port. Every request,
+/// read or write, is answered after a fixed latency (in micro-operations):
+/// a read with the old word, a write with zero as its acknowledgement.
+/// RAM addresses are offsets (see `ram_address`).
 pub struct RamPort {
     pub mem: IssRam,
     pub regs: [u64; 32],
@@ -37,21 +39,23 @@ impl RamPort {
 impl Port for RamPort {
     fn request(&mut self, kind: Ram, address: u64, data: u64) {
         self.log.push((kind, address, data));
-        match kind {
-            Ram::ReadMem => self
-                .pending
-                .push_back((self.latency, self.mem.read(address))),
-            Ram::ReadReg => self
-                .pending
-                .push_back((self.latency, self.regs[(address & 31) as usize])),
-            Ram::WriteMem if address == iss::UART_TX => {}
-            Ram::WriteMem => self.mem.write(address, data),
-            Ram::WriteReg => {
-                assert_ne!(address & 31, 0, "x0 write reached the register file");
-                self.regs[(address & 31) as usize] = data
+        let r = (address & 31) as usize;
+        let value = match kind {
+            Ram::ReadMem => self.mem.read(address),
+            Ram::ReadReg => self.regs[r],
+            Ram::WriteMem if address == iss::UART_TX => 0,
+            Ram::WriteMem => {
+                self.mem.write(address, data);
+                0
             }
-            Ram::None => {}
-        }
+            Ram::WriteReg => {
+                assert_ne!(r, 0, "x0 write reached the register file");
+                self.regs[r] = data;
+                0
+            }
+            Ram::None => return,
+        };
+        self.pending.push_back((self.latency, value));
     }
     fn poll(&mut self) -> Option<u64> {
         let front = self.pending.front_mut()?;
@@ -60,6 +64,16 @@ impl Port for RamPort {
         }
         front.0 -= 1;
         None
+    }
+}
+
+/// The architectural address of a memory offset: the microcode addresses
+/// the two RAM ranges as one contiguous memory.
+pub fn ram_address(offset: u64) -> u64 {
+    if offset < micro::C_RAM0_LEN {
+        offset + micro::C_RAM0
+    } else {
+        offset - micro::C_RAM0_LEN + micro::C_RAM1
     }
 }
 
@@ -259,7 +273,12 @@ pub fn differential_with_input(
         for r in 1..32 {
             assert_eq!(port.regs[r], iss.x[r], "x{r}");
         }
-        let mut a: Vec<_> = port.mem.words().filter(|w| w.1 != 0).collect();
+        let mut a: Vec<_> = port
+            .mem
+            .words()
+            .filter(|w| w.1 != 0)
+            .map(|(o, v)| (ram_address(o), v))
+            .collect();
         let mut b: Vec<_> = iss.ram.words().filter(|w| w.1 != 0).collect();
         a.sort();
         b.sort();

@@ -4,7 +4,8 @@
 //! Eight staggered round trips extend each pulse from 2 ticks to 16.
 use crate::grid::{E, Grid, N, S, Sim, W};
 
-pub fn transmitter() -> Sim {
+/// The strip's cells, 73 x 1 at the origin.
+pub fn grid() -> Grid {
     let mut g = Grid::new();
     g.route((64, 0), N, W);
     g.put((64, 0), E, N | W, 's', |i| i.n() || i.w());
@@ -25,6 +26,11 @@ pub fn transmitter() -> Sim {
         g.put((x, 0), W, W | E, 'p', |i| i.e() || i.w());
     }
     g.put((65, 0), S, W | E, 't', |i| !(i.e() || i.w()));
+    g
+}
+
+pub fn transmitter() -> Sim {
+    let g = grid();
     let mut sim = Sim::new(&g, 0, 0, 73, 1);
     sim.step(); // idle high
     sim

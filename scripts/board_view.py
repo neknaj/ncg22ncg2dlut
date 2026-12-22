@@ -100,6 +100,10 @@ td{padding:2px 0}td+td{text-align:right}
 #stage svg{position:absolute;left:0;top:0;overflow:visible}
 rect.t{fill:none;stroke:#ffcf6a;stroke-opacity:.35}
 rect.t:hover,rect.t.sel{stroke:#fff;stroke-opacity:1;fill:#fff;fill-opacity:.12}
+.lbl{font-weight:700;fill:#fff;paint-order:stroke;stroke:#0b0e13;stroke-width:1.4px;stroke-linejoin:round;text-anchor:middle;pointer-events:none}
+.lbl.small{font-size:3.2px}
+.coord{font-size:2.7px;fill:#dbeafe;paint-order:stroke;stroke:#0b0e13;stroke-width:1px;stroke-linejoin:round;text-anchor:middle;pointer-events:none}
+.leader{stroke:#ffcf6a;stroke-width:.35;stroke-opacity:.8;pointer-events:none}
 #info{white-space:pre-line}
 #tip{position:fixed;pointer-events:none;background:#1b2430;border:1px solid #33415a;padding:4px 8px;border-radius:4px;display:none;white-space:pre}
 small{color:#8b98a8}button{background:#1c2633;border:1px solid #33415a;color:inherit;padding:3px 8px;border-radius:4px;cursor:pointer}
@@ -131,7 +135,18 @@ const NS='http://www.w3.org/2000/svg',svg=document.getElementById('svg');
 const G=24,B=160; // profile gap and band size, in board cells
 svg.setAttribute('width',W+G+B);svg.setAttribute('height',H+G+B);
 let html='';
-for(const [n,x,y,w,h] of D.tiles)html+=`<rect class="t" data-n="${n}" x="${x}" y="${y}" width="${w}" height="${h}" vector-effect="non-scaling-stroke"/>`;
+for(const [n,x,y,w,h] of D.tiles){
+  html+=`<rect class="t" data-n="${n}" x="${x}" y="${y}" width="${w}" height="${h}" vector-effect="non-scaling-stroke"/>`;
+  const cx=x+w/2,cy=y+h/2;
+  if(w>=14&&h>=4){
+    html+=`<text class="lbl" x="${cx}" y="${cy-1}" font-size="${Math.min(6,Math.max(3.4,Math.min(w/10,h/3)))}">${n}</text>`;
+    if(w>=30&&h>=9)html+=`<text class="coord" x="${cx}" y="${cy+5}">(${x},${y}) ${w}×${h}</text>`;
+  }else{
+    const lx=x+w+3,ly=cy+1.2;
+    html+=`<line class="leader" x1="${x+w}" y1="${cy}" x2="${lx-1.2}" y2="${cy}"/>`;
+    html+=`<text class="lbl small" x="${lx}" y="${ly}" text-anchor="start">${n}</text>`;
+  }
+}
 const prof=(vals,len,horiz,color)=>{let d='';vals.forEach((v,i)=>{const s=B*v/len;if(s>0)d+=horiz?`M${i} ${H+G+B}v${-s}`:`M${W+G} ${i}h${s}`});
  return `<path d="${d}" stroke="${color}" stroke-width="1" fill="none" shape-rendering="crispEdges"/>`};
 const sum=(a,b)=>a.map((v,i)=>v+b[i]);

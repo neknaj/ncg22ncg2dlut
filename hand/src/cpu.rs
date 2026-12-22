@@ -12,7 +12,7 @@
 use crate::chain::{self, Chain};
 use crate::ctl::{self, Ctl};
 use crate::dp::{self, Dp};
-use crate::grid::{E, In, N, S, W};
+use crate::grid::{E, In, N, S, W, opposite};
 use crate::pnr::{End, NodeId, P, Pnr};
 use crate::uart;
 use crate::word::*;
@@ -77,6 +77,8 @@ pub struct Cpu {
     /// read-out link (hx+1, y0+2) east.
     pub ram_a: (P, u8, i64),
     pub ram_d: (P, u8, i64),
+    /// SIDE field bits 0..2: cells on the right edge driving them east.
+    pub side: [(P, u8); 3],
     /// Register band b loop tap for the host: cell whose east output carries
     /// bit 0 of band 0 at `reg_t0` + 2b (relative to the period).
     pub reg_tap: (i32, i32),
@@ -85,20 +87,16 @@ pub struct Cpu {
     pub uart: uart::Cells,
 }
 
-struct Tapper {
-    used: HashSet<(P, u8)>,
+pub(crate) struct Tapper {
+    pub(crate) used: HashSet<(P, u8)>,
     /// Fewest spare wires a tap must leave over the shortest path.
-    min_slack: i64,
-}
-
-fn dist(a: P, b: P) -> i64 {
-    ((a.0 - b.0).abs() + (a.1 - b.1).abs()) as i64
+    pub(crate) min_slack: i64,
 }
 
 impl Tapper {
     /// Choose a tap whose pattern reaches every sink at its tick (relative to
     /// the chain position) and route it with exact wire counts.
-    fn tap(
+    pub(crate) fn tap(
         &mut self,
         p: &mut Pnr,
         ch: &Chain,
@@ -110,15 +108,13 @@ impl Tapper {
         let (end0, tau0) = sinks[0];
         let q = p.end_pos(end0);
         let target = (tau0 + offset).rem_euclid(period);
-        let steps: Vec<std::collections::HashMap<P, u32>> = sinks
+        let targets: Vec<P> = sinks.iter().map(|&(e, _)| p.wire_target(e)).collect();
+        let steps: Vec<std::collections::HashMap<P, u32>> = targets
             .iter()
-            .map(|&(e, _)| p.steps_to(p.end_pos(e)))
+            .map(|&t| p.steps_to(t))
             .collect();
         let need = |k: usize, c: P| -> i64 {
-            steps[k]
-                .get(&c)
-                .map_or(i64::MAX / 4, |&s| s as i64 - 1)
-                .max(dist(c, p.end_pos(sinks[k].0)) - 1)
+            Pnr::wire_need(c, sinks[k].0, targets[k], &steps[k]).unwrap_or(i64::MAX / 4)
         };
         let mut best: Option<(i64, usize)> = None;
         for j in 0..ch.period {
@@ -137,16 +133,16 @@ impl Tapper {
             if slack < self.min_slack || !ok {
                 continue;
             }
-            assert!(
-                slack % 2 == 0,
-                "tap {net}: tick {tau0} has the wrong parity for {q:?}"
-            );
             if best.is_none_or(|b| slack < b.0) {
                 best = Some((slack, j));
             }
         }
-        let (_, j) = best.unwrap_or_else(|| panic!("no tap for {net}"));
+        let (bs, j) = best.unwrap_or_else(|| panic!("no tap for {net}"));
         let (c, d) = ch.tap(j).unwrap();
+        assert!(
+            bs % 2 == 0,
+            "{net}: tap {j} has the wrong parity for {q:?} (slack {bs})"
+        );
         self.used.insert((c, d));
         let lane_in = if d == S { W } else { E };
         p.g.put(c, d, lane_in, 't', move |i: In| i.get(lane_in));
@@ -165,14 +161,16 @@ impl Tapper {
 
 /// Time a sink of a loop-derived net: wire count congruent to `res` modulo
 /// 128, at least the shortest path plus `slack`.
-fn timed_mod(p: &mut Pnr, net: &str, end: End, res: i64, slack: i64) -> u32 {
+pub(crate) fn timed_mod(p: &mut Pnr, net: &str, end: End, res: i64, slack: i64) -> u32 {
     let a = p.src_pos(net);
-    let b = p.end_pos(end);
-    let steps = p.steps_to(b);
-    let need = steps
-        .get(&a)
-        .map_or(dist(a, b), |&s| (s as i64).max(dist(a, b)))
-        - 1
+    let target = p.wire_target(end);
+    let restore = p.keepout.remove(&a);
+    let steps = p.steps_to(target);
+    if restore {
+        p.keepout.insert(a);
+    }
+    let need = Pnr::wire_need(a, end, target, &steps)
+        .unwrap_or_else(|| panic!("{net}: {a:?} cannot reach {end:?}"))
         + slack;
     let mut w = res.rem_euclid(128);
     while w < need {
@@ -188,12 +186,47 @@ fn timed_mod(p: &mut Pnr, net: &str, end: End, res: i64, slack: i64) -> u32 {
 
 /// Fix the parity of a tick for a consumer cell: the tick at which cell q
 /// reads a chain-derived signal has the parity of q's coordinates plus k.
-fn par(t: i64, q: P, k: i64) -> i64 {
+pub(crate) fn par(t: i64, q: P, k: i64) -> i64 {
     if (t - q.0 as i64 - q.1 as i64 - k).rem_euclid(2) == 0 {
         t
     } else {
         t + 1
     }
+}
+
+/// Branch the cell at `from` eastward and wire the copy to `to` through
+/// free cells. The cell keeps its original outputs; the new east output has
+/// the same function as its south (down-bit) output.
+/// Tap a net on its routed tree and lay a copy through free input/output
+/// directions to the boundary cell `to`, which drives east.
+fn expose_net(p: &mut Pnr, name: &str, to: P, targets: &[P]) -> bool {
+    let (x0, y0, x1, y1) = p.area;
+    let ok = |c: P| {
+        c.0 >= x0
+            && c.0 <= x1
+            && c.1 >= y0
+            && c.1 <= y1
+            && !targets.contains(&c)
+    };
+    for &(cell, dir) in &p.tree_links(name) {
+        let Some(block) = p.g.cells.get(&cell).cloned() else {
+            continue;
+        };
+        for branch in [E, N, S, W] {
+            if block.outs & branch != 0 || p.g.outs(to) & E != 0 {
+                continue;
+            }
+            let Some(path) = p.g.find_path(cell, branch, to, W, &ok, 4000) else {
+                continue;
+            };
+            let f = move |i: In| block.table[i.0 as usize] & dir != 0;
+            p.g.put(cell, branch, block.ins, block.tag, f);
+            p.g.wire(&path, opposite(branch), opposite(W));
+            p.g.route(to, W, E);
+            return true;
+        }
+    }
+    false
 }
 
 pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
@@ -424,6 +457,11 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
     p.drive("ramD", ram_d_src, S);
     let ram_d_pin = (24, area.3 + 1);
     p.sink("ramD", ram_d_pin, N);
+    // The SIDE field (levels) for the memory controller leaves the right
+    // edge next to the ROM columns that drive them. These are tapped from
+    // the routed trees after compiling, so they do not disturb the CPU's
+    // routing problem.
+    let side_at = [(area.2, 78), (area.2, 82), (area.2, 86)];
 
     // ---- Fixed wire counts inside the datapath and sequencer.
     let w_x: i64 = 9;
@@ -755,6 +793,12 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
     });
     p.route_cached(&cache);
     p.compile();
+    for (b, &to) in side_at.iter().enumerate() {
+        assert!(
+            expose_net(&mut p, &format!("sd{b}"), to, &side_at),
+            "no free side route for sd{b}"
+        );
+    }
     // Register phase: X bit 0 of the gate frame leaves the bottom of the bank
     // at g0 - w_x; band 0's head reads bit 0 at that tick minus 16.
     let reg_t0 = g0 - w_x - 16;
@@ -775,6 +819,7 @@ pub fn build(img: &Image, rom: &[u64; crate::iss::ROM_WORDS]) -> Cpu {
         // hx+1 39 ticks later.
         ram_d: ((ram_d_pin.0, ram_d_pin.1 - 1), S, 39 + w_rd),
         reg_tap: (hx, y0),
+        side: side_at.map(|(x, y)| ((x, y), E)),
         reg_t0,
         taps,
         uart: uc,

@@ -3,6 +3,7 @@
 //!
 //!     cargo run --release -p ncg2dlut-hand --example board_dump -- DIR
 //!     python3 scripts/board_view.py DIR target/bench/hand-board.html
+use ncg22ncg2dlut_core::memory::SerialArray;
 use ncg2dlut_hand::asm::uart_boot;
 use ncg2dlut_hand::micro::{Flow, assemble, microcode};
 use ncg2dlut_hand::pnr::End;
@@ -15,10 +16,23 @@ fn main() {
     let prog = assemble(&microcode());
     let img = encode(&prog);
     let cpu = ncg2dlut_hand::cpu::build(&img, &uart_boot());
-    let g = &cpu.p.g;
-    let (x0, y0, x1, y1) = cpu.p.area;
-    let (w, h) = ((x1 - x0 + 1) as usize, (y1 - y0 + 1) as usize);
-    // Tiles: the hand-placed blocks, [name, x, y, w, h, period, inputs, outputs].
+    let mem = ncg2dlut_hand::mem::build(&cpu);
+    let grids = [&cpu.p.g, &mem.p.g, &mem.big];
+    let mut bx0 = i32::MAX;
+    let mut by0 = i32::MAX;
+    let mut bx1 = i32::MIN;
+    let mut by1 = i32::MIN;
+    for g in grids {
+        for &(x, y) in g.cells.keys() {
+            bx0 = bx0.min(x);
+            by0 = by0.min(y);
+            bx1 = bx1.max(x);
+            by1 = by1.max(y);
+        }
+    }
+    let (w, h) = ((bx1 - bx0 + 1) as usize, (by1 - by0 + 1) as usize);
+    // Tiles: the hand-placed CPU blocks and the cell memory, [name, x, y, w, h,
+    // period, inputs, outputs]. Coordinates are absolute until written out.
     let (xr, yr) = (cpu.ctl.xr, cpu.ctl.yr);
     let (hx, dy) = (cpu.dp.hx, cpu.dp.y0);
     let bbox = |pts: &mut dyn Iterator<Item = (i32, i32)>| {
@@ -33,6 +47,19 @@ fn main() {
     let rom_h = ncg2dlut_hand::ctl::ROWS as i32 + 10;
     // Blocks under the ROM move with its row count (see cpu::build).
     let sh = ncg2dlut_hand::ctl::ROWS - 42;
+    let (tx_x, tx_y) = (mem.tx_out.0.0 - 65, mem.tx_out.0.1);
+    let ctl = bbox(&mut mem
+        .p
+        .g
+        .cells
+        .keys()
+        .filter(|&&(x, y)| {
+            y > cpu.p.area.3 && !(x >= tx_x && x < tx_x + 73 && y == tx_y)
+        })
+        .map(|&(x, y)| (x, y)));
+    let regs = SerialArray::new(2, 1).unwrap();
+    let ram = SerialArray::new(ncg2dlut_hand::mem::COLS, ncg2dlut_hand::mem::ROWS).unwrap();
+    let trunk_y1 = mem.yr + 14 * (2 + 2 * ncg2dlut_hand::mem::ROWS as i32 - 1) + 2;
     let tiles: Vec<(&str, (i32, i32, i32, i32))> = vec![
         ("ROM", (xr - 2, yr - 5, rom_w, rom_h)),
         ("SEQ", (xr, yr - 20, 52, 13)),
@@ -41,6 +68,11 @@ fn main() {
         ("TABLE", (120, 118 + sh, 75, 15)),
         ("ICAP", (18, 108 + sh, 16, 4)),
         ("START", (126, 84 + sh, 3, 2)),
+        ("MEM CTL", ctl),
+        ("UART TX", (tx_x, tx_y, 73, 1)),
+        ("TRUNK", (mem.x0 - 20, mem.ytop, 20, trunk_y1 - mem.ytop + 1)),
+        ("REGS", (mem.x0, mem.yr, regs.width() as i32, regs.height() as i32)),
+        ("RAM", (mem.x0, mem.y0, ram.width() as i32, ram.height() as i32)),
     ];
     let inside = |x: i32, y: i32| {
         tiles
@@ -48,28 +80,31 @@ fn main() {
             .any(|(_, t)| x >= t.0 && x < t.0 + t.2 && y >= t.1 && y < t.1 + t.3)
     };
     let mut cells = vec![0u8; w * h];
-    for (&(x, y), c) in &g.cells {
-        if x < x0 || x > x1 || y < y0 || y > y1 {
-            continue;
+    for g in grids {
+        for (&(x, y), c) in &g.cells {
+            let v = c.outs.count_ones() as u8;
+            cells[(y - by0) as usize * w + (x - bx0) as usize] = v;
         }
-        let v = c.outs.count_ones() as u8;
-        cells[(y - y0) as usize * w + (x - x0) as usize] = v;
     }
     for y in 0..h {
         for x in 0..w {
-            if inside(x as i32 + x0, y as i32 + y0) && cells[y * w + x] != 0 {
+            if inside(x as i32 + bx0, y as i32 + by0) && cells[y * w + x] != 0 {
                 cells[y * w + x] += 8;
             }
         }
     }
-    let edges: u32 = g.cells.values().map(|c| c.outs.count_ones()).sum();
+    let edges: u32 = grids
+        .iter()
+        .flat_map(|g| g.cells.values())
+        .map(|c| c.outs.count_ones())
+        .sum();
     let tj: Vec<String> = tiles
         .iter()
         .map(|(n, t)| {
             format!(
                 "[\"{n}\",{},{},{},{},{},0,0]",
-                t.0 - x0,
-                t.1 - y0,
+                t.0 - bx0,
+                t.1 - by0,
                 t.2,
                 t.3,
                 ncg2dlut_hand::cpu::PERIOD
@@ -92,29 +127,28 @@ fn main() {
     // the input and output direction masks (ins << 4 | outs).
     let mut ent = vec![0u8; w * h];
     let mut io = vec![0u8; w * h];
-    for (&(x, y), c) in &g.cells {
-        if x < x0 || x > x1 || y < y0 || y > y1 {
-            continue;
+    for g in grids {
+        for (&(x, y), c) in &g.cells {
+            let mut hist = [0u32; 16];
+            for i in 0..16 {
+                hist[(c.table[i] & c.outs) as usize] += 1;
+            }
+            let hbits: f64 = hist
+                .iter()
+                .filter(|&&k| k > 0)
+                .map(|&k| {
+                    let p = k as f64 / 16.0;
+                    -p * p.log2()
+                })
+                .sum();
+            let k = (y - by0) as usize * w + (x - bx0) as usize;
+            ent[k] = 1 + (hbits * 60.0).round() as u8;
+            io[k] = c.ins << 4 | c.outs;
         }
-        let mut hist = [0u32; 16];
-        for i in 0..16 {
-            hist[(c.table[i] & c.outs) as usize] += 1;
-        }
-        let hbits: f64 = hist
-            .iter()
-            .filter(|&&k| k > 0)
-            .map(|&k| {
-                let p = k as f64 / 16.0;
-                -p * p.log2()
-            })
-            .sum();
-        let k = (y - y0) as usize * w + (x - x0) as usize;
-        ent[k] = 1 + (hbits * 60.0).round() as u8;
-        io[k] = c.ins << 4 | c.outs;
     }
     std::fs::write(format!("{dir}/board.entropy"), ent).unwrap();
     std::fs::write(format!("{dir}/board.io"), io).unwrap();
-    regions(&dir, &cpu, &prog, w, h);
+    regions(&dir, &cpu, &prog, bx0, by0, w, h);
     println!("wrote {dir}: board {w}x{h}");
 }
 
@@ -126,6 +160,8 @@ fn regions(
     dir: &str,
     cpu: &ncg2dlut_hand::cpu::Cpu,
     prog: &ncg2dlut_hand::micro::Program,
+    bx0: i32,
+    by0: i32,
     w: usize,
     h: usize,
 ) {
@@ -317,18 +353,21 @@ fn regions(
     };
     let ng = groups.len();
     let id_block = |k: usize| (1 + ng + k) as u8;
-    let (x0, y0) = (cpu.p.area.0, cpu.p.area.1);
     let mut reg = vec![255u8; w * h];
     for (&(x, y), _) in &cpu.p.g.cells {
-        if x >= x0 && y >= y0 && ((x - x0) as usize) < w && ((y - y0) as usize) < h {
-            reg[(y - y0) as usize * w + (x - x0) as usize] = 0;
+        let ix = x - bx0;
+        let iy = y - by0;
+        if ix >= 0 && iy >= 0 && (ix as usize) < w && (iy as usize) < h {
+            reg[iy as usize * w + ix as usize] = 0;
         }
     }
     let mut paint = |x: i32, y: i32, id: u8| {
-        if x < x0 || y < y0 || (x - x0) as usize >= w || (y - y0) as usize >= h {
+        let ix = x - bx0;
+        let iy = y - by0;
+        if ix < 0 || iy < 0 || (ix as usize) >= w || (iy as usize) >= h {
             return;
         }
-        let k = (y - y0) as usize * w + (x - x0) as usize;
+        let k = iy as usize * w + ix as usize;
         if reg[k] == 0 {
             reg[k] = id;
         }

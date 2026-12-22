@@ -10,6 +10,8 @@ pub mod dp;
 pub mod dptest;
 pub mod grid;
 pub mod iss;
+pub mod mem;
+pub mod memtest;
 pub mod micro;
 pub mod pnr;
 pub mod testbench;
